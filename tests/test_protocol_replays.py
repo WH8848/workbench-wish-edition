@@ -926,6 +926,12 @@ class ProtocolReplayAndMaintenanceTests(unittest.TestCase):
                 rule_prompt = ext_mod.get_enabled_rules_prompt(st_db, provider_kind="http", workspace_dir=str(ws_dir))
                 self.assertIn("Project rule body.", rule_prompt)
                 self.assertNotIn("GLOBAL_RULE_BODY", rule_prompt)
+                stripped = ext_mod._strip_plan_confirmation_clause(
+                    "- 涉及多文件修改、新功能架构或复杂重构前，先输出简洁的修改计划与涉及文件清单，等确认后再动手。\n"
+                    "- 局部小改动直接执行，遵循最小改动原则。"
+                )
+                self.assertNotIn("等确认后再动手", stripped)
+                self.assertIn("遵循最小改动原则", stripped)
 
                 listing = ext_mod.list_extensions(st_db, workspace_dir=str(ws_dir))
                 wb_item = next(s for s in listing["skills"] if s.get("source") == "workbench" and s["name"] == "code-review")

@@ -896,7 +896,17 @@ def _resolve_layered_extensions(wb_skills, ws_skills, a_skills, ws_rules, a_rule
     }
 
 
-def get_enabled_rules_prompt(storage, provider_kind="", workspace_dir=None):
+def _strip_plan_confirmation_clause(body):
+    """Remove 'confirm plan before multi-file coding' clauses when workbench collaboration already has a coordinator."""
+    out = []
+    for ln in str(body or "").splitlines():
+        if ("先输出" in ln or "先给" in ln or "先定方案" in ln) and ("确认" in ln or "动手" in ln) and ("计划" in ln or "方案" in ln):
+            continue
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def get_enabled_rules_prompt(storage, provider_kind="", workspace_dir=None, strip_plan_gate=False):
     """Build Markdown block of enabled global, user-plugin & workspace rules (workspace shadows global)."""
     # Antigravity (agy) 原生已加载 ~/.gemini/config/rules、plugins/*/rules 与 .agents/rules，跳过重复注入节省 Token
     if str(provider_kind or "").strip().lower() == "gemini_cli":
@@ -911,6 +921,8 @@ def get_enabled_rules_prompt(storage, provider_kind="", workspace_dir=None):
     total_chars = 0
     for r in enabled[:12]:
         body = str(r["content"]).strip()
+        if strip_plan_gate:
+            body = _strip_plan_confirmation_clause(body)
         if not body:
             continue
         if total_chars + len(body) > 28000:

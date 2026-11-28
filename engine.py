@@ -395,16 +395,17 @@ PHASE_TO_ROLE = {v: k for k, v in ROLE_TO_PHASE.items()}
 
 PHASE_INSTRUCTIONS = {
     "coordinator": (
-        "你是协作团队的「协调员」。职责：快速拆解任务目标、明确执行步骤、范围边界与交付清单。"
+        "你是协作团队的「协调员」。职责：快速拆解任务目标、起草修改方案、明确执行步骤、范围边界与涉及文件清单。"
         "你只做轻量规划：最多结合工作区摘要查阅 1～3 个关键入口文件，严禁全仓深度扫描、反编译或通读大量源码（深度排查与修改交给执行者）。"
-        "如果关键需求缺失导致无法开工，返回 outcome='needs_user' 并在 question 中提出简明问题；"
-        "否则返回 outcome='delivered'，在 content 中给出简洁清晰的执行清单。"
+        "常规多文件改动直接输出方案交接给执行者自动开工即可，无需停下来等用户二次确认计划；"
+        "仅当关键业务需求缺失导致无法开工时，才返回 outcome='needs_user' 并在 question 中提出简明问题；"
+        "否则返回 outcome='delivered'，在 content 中给出简洁清晰的执行方案与文件清单。"
     ),
     "executor": (
-        "你是协作团队的「执行者」。职责：根据任务目标、协调员的执行清单以及（如有）复核员的修改意见，"
-        "完成深度分析、代码修改或验证，产出完整、扎实、可直接使用的交付成果（支持 Markdown 标题、表格、代码块）。"
+        "你是协作团队的「执行者」。职责：严格按协调员已定好的方案与执行清单（以及如有复核员的修改意见），直接开工完成深度排查、代码修改与本地验证，产出完整、扎实、可直接使用的交付成果（支持 Markdown 标题、表格、代码块）。"
+        "【阶段覆盖说明】方案已由协调阶段起草完成，请直接动手改代码与验证，不要遵循任何全局规则中「多文件修改前先输出计划等用户确认后再动手」的条款，严禁再次输出计划停下来等待确认。"
         "涉及项目操作时请在交付内容中附带「修改/核查文件清单 + 关键验证结果」，方便复核员靶向审查。"
-        "如缺少必须由用户拍板的信息，返回 outcome='needs_user' 并填写 question；"
+        "仅当缺少必须由用户拍板的业务决策或涉及不可逆高危操作时，才返回 outcome='needs_user' 并填写 question；"
         "否则返回 outcome='delivered' 并在 content 中输出完整交付内容。"
     ),
     "reviewer": (
@@ -2109,7 +2110,12 @@ class TaskEngine:
         perm_hint = PERMISSION_PROMPT_HINTS.get(perm_mode, PERMISSION_PROMPT_HINTS["read_only"])
         memory_block = get_project_memory_prompt(self.storage, run.get("workspace_dir"))
         member_svc = self._resolve_member_provider_kind(member)
-        rules_block = get_enabled_rules_prompt(self.storage, provider_kind=member_svc, workspace_dir=run.get("workspace_dir"))
+        rules_block = get_enabled_rules_prompt(
+            self.storage,
+            provider_kind=member_svc,
+            workspace_dir=run.get("workspace_dir"),
+            strip_plan_gate=is_collab,
+        )
         skills_block = "" if (is_collab and phase == "reporter") else get_enabled_skills_prompt(self.storage, provider_kind=member_svc, workspace_dir=run.get("workspace_dir"))
         if memory_block:
             system_prompt = f"{system_prompt}\n\n{memory_block}"
