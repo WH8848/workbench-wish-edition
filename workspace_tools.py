@@ -467,24 +467,29 @@ def _tool_edit_file(workspace_dir, args):
 
 
 def _tool_run_command(workspace_dir, args):
+    from process_guard import assign_process_to_job
+
     command = str(args.get("command") or "").strip()
     if not command:
         return "错误：请提供 command 参数"
     root, _ = _safe_resolve(workspace_dir, "")
     shell_cmd = ["powershell", "-NoProfile", "-Command", command] if os.name == "nt" else ["sh", "-c", command]
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             shell_cmd,
             cwd=str(root),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=30,
             creationflags=_no_window_flags(),
         )
-        out = (proc.stdout or "").strip()
-        err = (proc.stderr or "").strip()
+        assign_process_to_job(proc)
+        stdout, stderr = proc.communicate(timeout=30)
+        out = (stdout or "").strip()
+        err = (stderr or "").strip()
         parts = [f"退出码：{proc.returncode}"]
         if out:
             parts.append(f"标准输出：\n{out[:16000]}")
@@ -492,6 +497,12 @@ def _tool_run_command(workspace_dir, args):
             parts.append(f"错误输出：\n{err[:6000]}")
         return "\n\n".join(parts)
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
         return "命令执行超时（超过 30 秒已终止）。"
     except Exception as exc:
         return f"命令执行失败：{exc}"

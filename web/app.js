@@ -397,10 +397,10 @@ function bindEvents() {
   msgInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      submitUserMessage();
+      submitUserMessage(null, { allowStop: false });
     }
   });
-  $("#message-form").addEventListener("submit", (e) => { e.preventDefault(); submitUserMessage(); });
+  $("#message-form").addEventListener("submit", (e) => { e.preventDefault(); submitUserMessage(null, { allowStop: true }); });
   $("#send-mode-btn")?.addEventListener("click", toggleSendMode);
   renderSendModeToggle();
   $("#queued-flush-btn")?.addEventListener("click", async () => {

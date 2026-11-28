@@ -519,6 +519,454 @@ class ProtocolReplayAndMaintenanceTests(unittest.TestCase):
             eng.shutdown()
             st_db.close()
 
+    def test_repeat_tool_reminder_and_tool_result_pruning(self):
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        ws_dir = self.tmp_path / "repeat_ws"
+        ws_dir.mkdir()
+        (ws_dir / "big.txt").write_text(("LINE_DATA_" * 400) + "\nEND_MARKER", encoding="utf-8")
+
+        seen_bodies = []
+
+        class _MockHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                body = json.loads(raw.decode("utf-8"))
+                seen_bodies.append(body)
+                step = len(seen_bodies)
+                if step <= 3:
+                    resp = {
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": f"call_{step}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_workspace_file",
+                                        "arguments": json.dumps({"path": "big.txt"}),
+                                    },
+                                }],
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 10, "total_tokens": 210},
+                    }
+                else:
+                    resp = {
+                        "choices": [{"message": {"role": "assistant", "content": "已综合 big.txt 完成回答"}}],
+                        "usage": {"prompt_tokens": 300, "completion_tokens": 20, "total_tokens": 320},
+                    }
+                data = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+        port = srv.server_address[1]
+        t = _threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            prov = providers_mod.HTTPProvider(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="deepseek-flash",
+                api_key="sk-test",
+            )
+            res = prov.complete({
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "读 big.txt"},
+                ],
+                "workspace_dir": str(ws_dir),
+                "permission_mode": "read_only",
+                "disable_stream": True,
+                "prune_threshold_tokens": 600,
+            })
+            self.assertIn("完成回答", res["content"])
+            self.assertEqual(len(seen_bodies), 4)
+            # Round 4 messages must contain: (a) repeat-tool reminder on the 3rd identical call, (b) pruned early tool output
+            r4_msgs = seen_bodies[3]["messages"]
+            tool_msgs = [m for m in r4_msgs if m.get("role") == "tool"]
+            self.assertEqual(len(tool_msgs), 3)
+            self.assertIn("系统防循环提醒", tool_msgs[2]["content"])
+            self.assertIn("早期工具输出已自动剪枝", tool_msgs[0]["content"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_prefix_cache_llm_summary_and_fallback(self):
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import engine as engine_mod
+        from storage import Storage
+
+        ws_dir = self.tmp_path / "compact_ws"
+        ws_dir.mkdir()
+        (ws_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        captured = []
+        fail_flag = {"fail": False}
+
+        class _MockSummaryHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                body = json.loads(raw.decode("utf-8"))
+                captured.append(body)
+                if fail_flag["fail"]:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                resp = {
+                    "choices": [{"message": {"role": "assistant", "content": "- 核心目标：完成模块重构\n- 关键文件：a.py"}}],
+                    "usage": {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 950}, "completion_tokens": 30, "total_tokens": 1030},
+                }
+                data = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockSummaryHandler)
+        port = srv.server_address[1]
+        _threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        st_db = Storage(str(self.tmp_path / "compact.db"))
+        eng = engine_mod.TaskEngine(st_db)
+        try:
+            pid = st_db.save_provider({
+                "name": "MockDeepSeek",
+                "preset": "deepseek",
+                "kind": "http",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "api_key": "sk-test",
+                "default_model": "deepseek-flash",
+                "is_default": True,
+            })
+            run_id = eng.create_run({
+                "title": "智能摘要测试",
+                "goal": "重构模块",
+                "mode": "direct",
+                "workspace_dir": str(ws_dir),
+                "members": [{"id": "assistant", "role": "执行", "service": "http", "provider_id": pid, "model": "deepseek-flash", "provider_name": "MockDeepSeek"}],
+            })
+            frozen_sys = "FROZEN_SYSTEM_PREFIX_BYTES_V1"
+            st_db.save_cli_session_handle(run_id, "http_prefix", {
+                "base_system": frozen_sys,
+                "workspace_dir": str(ws_dir),
+                "model": "deepseek-flash",
+            })
+            for idx in range(8):
+                st_db.add_message(run_id, "user" if idx % 2 == 0 else "assistant", "u" if idx % 2 == 0 else "a", f"长对话记录第 {idx} 轮：" + ("详情内容" * 80))
+
+            cres = eng.compact_run(run_id, keep_recent=2, auto=False)
+            self.assertTrue(cres["compacted"])
+            self.assertEqual(cres["summary_method"], "llm_prefix_cache")
+            self.assertEqual(len(captured), 1)
+            sent_msgs = captured[0]["messages"]
+            # Must replay exact frozen system prompt + tools schema and put compaction instruction at tail
+            self.assertEqual(sent_msgs[0]["role"], "system")
+            self.assertEqual(sent_msgs[0]["content"], frozen_sys)
+            self.assertTrue(isinstance(captured[0].get("tools"), list) and len(captured[0]["tools"]) > 0)
+            self.assertEqual(sent_msgs[-1]["role"], "user")
+            self.assertIn("压缩引擎", sent_msgs[-1]["content"])
+
+            # Now simulate HTTP 500 failure -> must gracefully fall back to local structured summary
+            fail_flag["fail"] = True
+            for idx in range(6):
+                st_db.add_message(run_id, "user" if idx % 2 == 0 else "assistant", "u" if idx % 2 == 0 else "a", f"后续轮次 {idx}：" + ("继续排查" * 80))
+            cres2 = eng.compact_run(run_id, keep_recent=2, auto=False)
+            self.assertTrue(cres2["compacted"])
+            self.assertEqual(cres2["summary_method"], "local")
+        finally:
+            eng.shutdown()
+            st_db.close()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_steer_three_paths_http_codex_and_acp_soft(self):
+        import threading as _threading
+        import time as _time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import engine as engine_mod
+        from storage import Storage
+
+        # 1. HTTP active steer: inject user message between tool call and next model step
+        ws_dir = self.tmp_path / "steer_ws"
+        ws_dir.mkdir()
+        (ws_dir / "note.txt").write_text("hello", encoding="utf-8")
+
+        http_bodies = []
+        entered_tool = _threading.Event()
+        steer_sent = _threading.Event()
+
+        class _SteerHttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                body = json.loads(raw.decode("utf-8"))
+                http_bodies.append(body)
+                if len(http_bodies) == 1:
+                    entered_tool.set()
+                    steer_sent.wait(timeout=5.0)
+                    resp = {
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_s1",
+                                    "type": "function",
+                                    "function": {"name": "read_workspace_file", "arguments": json.dumps({"path": "note.txt"})},
+                                }],
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+                    }
+                else:
+                    resp = {
+                        "choices": [{"message": {"role": "assistant", "content": "已按中途纠偏完成"}}],
+                        "usage": {"prompt_tokens": 150, "completion_tokens": 15, "total_tokens": 165},
+                    }
+                data = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SteerHttpHandler)
+        port = srv.server_address[1]
+        _threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        st_db = Storage(str(self.tmp_path / "steer.db"))
+        eng = engine_mod.TaskEngine(st_db)
+        try:
+            pid = st_db.save_provider({
+                "name": "SteerHTTP",
+                "preset": "deepseek",
+                "kind": "http",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "api_key": "sk-test",
+                "default_model": "deepseek-flash",
+                "is_default": True,
+            })
+            run_id = eng.create_run({
+                "title": "Steer测试",
+                "goal": "读一下 note.txt",
+                "mode": "direct",
+                "workspace_dir": str(ws_dir),
+                "members": [{"id": "assistant", "role": "执行", "service": "http", "provider_id": pid, "model": "deepseek-flash", "provider_name": "SteerHTTP"}],
+            })
+            st_db.add_message(run_id, "user", "我", "读一下 note.txt")
+            st_db.update_run(run_id, status="running")
+
+            worker_t = _threading.Thread(target=eng._direct, args=(run_id,), daemon=True)
+            worker_t.start()
+            self.assertTrue(entered_tool.wait(timeout=5.0))
+            steered_run = eng.add_user_message(run_id, "顺便改成英文输出", continue_run=True, steer=True)
+            self.assertEqual(steered_run.get("steer_mode"), "http_active")
+            steer_sent.set()
+            worker_t.join(timeout=8.0)
+
+            self.assertEqual(len(http_bodies), 2)
+            r2_text = "\n".join(str(m.get("content") or "") for m in http_bodies[1]["messages"])
+            self.assertIn("顺便改成英文输出", r2_text)
+        finally:
+            eng.shutdown()
+            st_db.close()
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Codex native turn/steer via replay subprocess
+        log_codex = self.tmp_path / "codex_steer.jsonl"
+        cpool = CodexAppServerPool()
+        codex_box = {}
+        try:
+            with _replay_subprocess("codex", log_codex):
+                def _run_codex_turn():
+                    codex_box["res"] = cpool.complete_turn(
+                        "fake_codex",
+                        messages=[{"role": "user", "content": "__WAIT_STEER__ 先查一下"}],
+                        model="gpt-6-astra",
+                        workspace_dir=str(self.tmp_path),
+                        session_key="run:701:direct",
+                        run_id=701,
+                    )
+
+                ct = _threading.Thread(target=_run_codex_turn, daemon=True)
+                ct.start()
+                for _ in range(50):
+                    if 701 in cpool._active_runs:
+                        break
+                    _time.sleep(0.05)
+                ok_steer = cpool.steer_run(701, "改为只检查核心模块")
+                self.assertTrue(ok_steer)
+                ct.join(timeout=8.0)
+                self.assertIn("res", codex_box)
+        finally:
+            cpool.shutdown()
+        codex_rec = [r["msg"] for r in _read_recorded(log_codex)]
+        self.assertTrue(any(m.get("method") == "turn/steer" for m in codex_rec))
+
+        # 3. ACP soft_cancel_run preserves sessionId so next turn reuses same session
+        log_agy = self.tmp_path / "agy_soft_steer.jsonl"
+        apool = AgyAcpPool()
+        try:
+            with _replay_subprocess("agy", log_agy):
+                def _run_agy_turn():
+                    apool.complete_turn(
+                        "fake_agy",
+                        messages=[{"role": "user", "content": "__WAIT_CANCEL__ 初始任务"}],
+                        model="gemini-4-argon-high",
+                        workspace_dir=str(self.tmp_path),
+                        session_key="run:702:direct",
+                        run_id=702,
+                    )
+
+                at = _threading.Thread(target=_run_agy_turn, daemon=True)
+                at.start()
+                for _ in range(50):
+                    if 702 in apool._active_runs:
+                        break
+                    _time.sleep(0.05)
+                self.assertTrue(apool.soft_cancel_run(702))
+                at.join(timeout=8.0)
+                # Session MUST still be cached for reuse (not invalidated)
+                self.assertIn("run:702:direct", apool._sessions)
+                # Next turn reuses the exact same sessionId without session/new
+                apool.complete_turn(
+                    "fake_agy",
+                    messages=[
+                        {"role": "user", "content": "__WAIT_CANCEL__ 初始任务"},
+                        {"role": "user", "content": "纠偏后的新指令"},
+                    ],
+                    model="gemini-4-argon-high",
+                    workspace_dir=str(self.tmp_path),
+                    session_key="run:702:direct",
+                    run_id=702,
+                )
+        finally:
+            apool.shutdown()
+        agy_rec = [r["msg"] for r in _read_recorded(log_agy)]
+        self.assertEqual(sum(1 for m in agy_rec if m.get("method") == "session/new"), 1)
+        self.assertTrue(any(m.get("method") == "session/cancel" for m in agy_rec))
+        self.assertEqual(sum(1 for m in agy_rec if m.get("method") == "session/prompt"), 2)
+
+    def test_layered_skill_and_rule_shadowing_and_budget(self):
+        import extensions as ext_mod
+        from storage import Storage
+
+        ws_dir = self.tmp_path / "layered_ws"
+        (ws_dir / ".agents" / "skills" / "code-review").mkdir(parents=True)
+        (ws_dir / ".agents" / "skills" / "code-review" / "SKILL.md").write_text(
+            "---\nname: code-review\ndescription: 项目专属 TS 审查\n---\n# Project Code Review\nUse ESLint.",
+            encoding="utf-8",
+        )
+        (ws_dir / ".agents" / "rules").mkdir(parents=True)
+        (ws_dir / ".agents" / "rules" / "style.md").write_text(
+            "---\ntrigger: always_on\n---\n# Shared Rule\nProject rule body.",
+            encoding="utf-8",
+        )
+
+        st_db = Storage(str(self.tmp_path / "layered.db"))
+        try:
+            ext_mod.save_workbench_skill(st_db, {
+                "name": "code-review",
+                "description": "工作台全局审查",
+                "content": "GLOBAL_WB_REVIEW_BODY " * 40,
+                "enabled": True,
+            })
+            fake_global_skills = [{
+                "id": "agy-skill:code-review",
+                "name": "code-review",
+                "description": "全局插件审查",
+                "source": "antigravity",
+                "source_label": "Antigravity",
+                "scope": "global",
+                "enabled": True,
+                "shared_inject": True,
+                "tokens": 90,
+                "path": str(ws_dir),
+            }]
+            fake_global_rules = [{
+                "id": "agy-rule:shared",
+                "name": "Shared Rule",
+                "description": "全局同名规则",
+                "source": "antigravity",
+                "source_label": "Antigravity",
+                "scope": "global",
+                "trigger": "always_on",
+                "content": "GLOBAL_RULE_BODY",
+                "enabled": True,
+                "shared_inject": True,
+                "tokens": 120,
+                "path": str(ws_dir),
+            }]
+            with mock.patch.object(ext_mod, "_discover_antigravity", return_value=([], [], fake_global_skills, fake_global_rules)), \
+                 mock.patch.object(ext_mod, "_discover_codex", return_value=([], [], [])), \
+                 mock.patch.object(ext_mod, "_discover_dsh", return_value=([], [], [])):
+                sk_prompt = ext_mod.get_enabled_skills_prompt(st_db, provider_kind="http", workspace_dir=str(ws_dir))
+                # Workspace skill shadows workbench & global skill with same name
+                self.assertIn("项目专属 TS 审查", sk_prompt)
+                self.assertNotIn("GLOBAL_WB_REVIEW_BODY", sk_prompt)
+                self.assertNotIn("全局插件审查", sk_prompt)
+
+                rule_prompt = ext_mod.get_enabled_rules_prompt(st_db, provider_kind="http", workspace_dir=str(ws_dir))
+                self.assertIn("Project rule body.", rule_prompt)
+                self.assertNotIn("GLOBAL_RULE_BODY", rule_prompt)
+
+                listing = ext_mod.list_extensions(st_db, workspace_dir=str(ws_dir))
+                wb_item = next(s for s in listing["skills"] if s.get("source") == "workbench" and s["name"] == "code-review")
+                ag_item = next(s for s in listing["skills"] if s.get("source") == "antigravity" and s["name"] == "code-review")
+                self.assertEqual(wb_item.get("shadowed_by"), "当前项目")
+                self.assertEqual(ag_item.get("shadowed_by"), "当前项目")
+                # Token budget counts only active (non-shadowed) entries
+                budget_names = [it["name"] for it in listing["token_budget"]["items"]]
+                self.assertEqual(sum(1 for n in budget_names if "code-review" in n), 1)
+                self.assertEqual(sum(1 for n in budget_names if "Shared Rule" in n), 1)
+        finally:
+            st_db.close()
+
+    def test_windows_job_object_process_guard(self):
+        import os as _os
+        import subprocess as _sp
+        import sys as _sys
+        from process_guard import assign_process_to_job, is_process_in_workbench_job
+
+        if _os.name != "nt":
+            self.skipTest("Windows-only Job Object verification")
+        proc = _sp.Popen(
+            [_sys.executable, "-c", "import time; time.sleep(10)"],
+            stdout=_sp.PIPE,
+            stderr=_sp.PIPE,
+            creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            self.assertTrue(assign_process_to_job(proc))
+            self.assertTrue(is_process_in_workbench_job(proc))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

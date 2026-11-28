@@ -61,6 +61,25 @@ def run_codex(log_path):
             tcfg = cfg["turns"][min(turn_idx, len(cfg["turns"]) - 1)]
             turn_idx += 1
             _send({"jsonrpc": "2.0", "id": req_id, "result": {"turn": {"id": tcfg["turn_id"], "threadId": tid}}})
+            inp = params.get("input") or []
+            inp_txt = " ".join(str(x.get("text") or "") for x in inp if isinstance(x, dict))
+            if "__WAIT_STEER__" in inp_txt:
+                # Hold turn open until a turn/steer arrives, then acknowledge and finish
+                while True:
+                    next_msg = _read_msg()
+                    if next_msg is None:
+                        return
+                    if not next_msg:
+                        continue
+                    _record(log_path, {"dir": "in", "msg": next_msg})
+                    nm = next_msg.get("method")
+                    nid = next_msg.get("id")
+                    if nm == "turn/steer":
+                        if nid is not None:
+                            _send({"jsonrpc": "2.0", "id": nid, "result": {"ok": True}})
+                        break
+                    elif nid is not None:
+                        _send({"jsonrpc": "2.0", "id": nid, "result": {}})
             for notif in tcfg["notifications"]:
                 np = dict(notif.get("params") or {})
                 np["threadId"] = tid
@@ -97,6 +116,25 @@ def run_acp(mode, log_path):
             sid = params.get("sessionId") or cfg["session_new"]["sessionId"]
             tcfg = cfg["turns"][min(turn_idx, len(cfg["turns"]) - 1)]
             turn_idx += 1
+            prompt_blocks = params.get("prompt") or []
+            p_txt = " ".join(str(b.get("text") or "") for b in prompt_blocks if isinstance(b, dict))
+            if "__WAIT_CANCEL__" in p_txt:
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "waiting..."}}},
+                })
+                while True:
+                    next_msg = _read_msg()
+                    if next_msg is None:
+                        return
+                    if not next_msg:
+                        continue
+                    _record(log_path, {"dir": "in", "msg": next_msg})
+                    if next_msg.get("method") == "session/cancel":
+                        _send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                        break
+                continue
             for upd in tcfg.get("updates") or []:
                 _send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
             for preq in tcfg.get("permission_requests") or []:

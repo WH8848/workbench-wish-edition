@@ -421,6 +421,9 @@ export function renderExtensionsDialog() {
     const sourceTagHtml = item.source !== "workbench"
       ? `<span class="ext-src-tag">${escapeHtml(item.source_label || item.source)}</span>`
       : "";
+    const shadowTagHtml = item.shadowed_by
+      ? `<span class="ext-src-tag is-shadowed" title="当前项目或更近层级存在同名条目，此条已自动退让不重复注入">已被${escapeHtml(item.shadowed_by)}覆盖</span>`
+      : "";
 
     let rightHtml = "";
     if (item.toggleable && item.editable) {
@@ -459,6 +462,7 @@ export function renderExtensionsDialog() {
             <strong>${escapeHtml(item.name)}</strong>
             ${sourceTagHtml}
             ${badgeHtml}
+            ${shadowTagHtml}
           </div>
           <div class="ext-row-desc" title="${escapeHtml(item.description || "")}">${escapeHtml(item.description || "")}</div>
         </div>

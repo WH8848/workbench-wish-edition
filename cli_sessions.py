@@ -11,6 +11,7 @@ from collections import deque
 from pathlib import Path
 
 from observability import get_logger
+from process_guard import assign_process_to_job
 from workspace_tools import is_safe_readonly_command, normalize_permission_mode
 
 _LOG = get_logger("cli_sessions")
@@ -210,6 +211,7 @@ class _JsonRpcProcess:
             bufsize=1,
             creationflags=_no_window_flags(),
         )
+        assign_process_to_job(self._proc)
         t_out = threading.Thread(target=self._read_stdout, name="rpc-stdout", daemon=True)
         t_err = threading.Thread(target=self._read_stderr, name="rpc-stderr", daemon=True)
         t_out.start()
@@ -517,6 +519,40 @@ class CodexAppServerPool:
             ev_q.put_nowait(("__cancelled__", {}))
         except Exception:
             pass
+
+    def steer_run(self, run_id, text):
+        """Send native Codex app-server `turn/steer` into an active running turn."""
+        if run_id is None or not str(text or "").strip():
+            return False
+        with self._listeners_lock:
+            active = self._active_runs.get(int(run_id))
+        if not active:
+            return False
+        tid, turn_id, _ = active
+        rpc = self._rpc
+        if not tid or rpc is None or not rpc.alive:
+            return False
+        input_items = [{"type": "text", "text": str(text).strip()}]
+        payloads = []
+        if turn_id:
+            payloads.append({"threadId": tid, "expectedTurnId": turn_id, "input": input_items})
+            payloads.append({"threadId": tid, "turnId": turn_id, "input": input_items})
+        else:
+            payloads.append({"threadId": tid, "input": input_items})
+        for params in payloads:
+            try:
+                rpc.send_request("turn/steer", params, timeout=8.0)
+                _LOG.info("Codex native turn/steer accepted: run_id=%s thread=%s turn=%s", run_id, tid, turn_id)
+                return True
+            except JsonRpcError as exc:
+                if exc.code == -32602:
+                    continue
+                _LOG.warning("Codex turn/steer failed: %s", exc)
+                return False
+            except Exception as exc:
+                _LOG.warning("Codex turn/steer failed: %s", exc)
+                return False
+        return False
 
     def invalidate_session(self, session_key):
         with self._lock:
@@ -904,6 +940,7 @@ class AgyAcpPool:
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # session_id -> callback(update_dict)
         self._active_runs = {}  # run_id -> session_id
+        self._soft_steered_runs = set()
 
     def _ensure_started(self, binary):
         with self._lock:
@@ -1027,6 +1064,28 @@ class AgyAcpPool:
                 rpc.send_notification("session/cancel", {"sessionId": sid})
             except Exception:
                 pass
+
+    def soft_cancel_run(self, run_id):
+        """Cancel active ACP prompt while preserving sessionId/KV cache for immediate steering follow-up."""
+        if run_id is None:
+            return False
+        rid = int(run_id)
+        with self._listeners_lock:
+            sid = self._active_runs.get(rid)
+            if not sid:
+                return False
+            self._soft_steered_runs.add(rid)
+        rpc = self._rpc
+        if rpc is not None and rpc.alive:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": sid})
+                _LOG.info("ACP soft-steer cancel sent: run_id=%s session=%s", rid, sid)
+                return True
+            except Exception:
+                pass
+        with self._listeners_lock:
+            self._soft_steered_runs.discard(rid)
+        return False
 
     def invalidate_session(self, session_key):
         with self._lock:
@@ -1281,7 +1340,8 @@ class AgyAcpPool:
                 get_last_activity=lambda: self._last_activity.get(session_id, time.monotonic()),
             )
             # 若模型因某次写/受限工具被拒绝导致首轮未输出正文，则追问一次要求基于已有信息直接输出结论
-            if not "".join(content_parts).strip():
+            is_soft_steered = run_id is not None and int(run_id) in self._soft_steered_runs
+            if not is_soft_steered and not "".join(content_parts).strip():
                 self._last_activity[session_id] = time.monotonic()
                 resp2 = rpc.send_request(
                     "session/prompt",
@@ -1301,7 +1361,7 @@ class AgyAcpPool:
                 saved_meta = {
                     "session_id": session_id,
                     "external_id": session_id,
-                    "synced_count": len(conv_msgs) + 1,
+                    "synced_count": len(conv_msgs) if is_soft_steered else (len(conv_msgs) + 1),
                     "workspace_dir": cwd,
                     "model": current_model,
                 }
@@ -1334,7 +1394,23 @@ class AgyAcpPool:
                     self._sessions.clear()
             raise
         except Exception:
-            if session_key:
+            was_soft = run_id is not None and int(run_id) in self._soft_steered_runs
+            if was_soft and session_key and not ephemeral:
+                saved_meta = {
+                    "session_id": session_id,
+                    "external_id": session_id,
+                    "synced_count": len(conv_msgs),
+                    "workspace_dir": cwd,
+                    "model": current_model,
+                }
+                with self._lock:
+                    self._sessions[session_key] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
+            elif session_key:
                 self.invalidate_session(session_key)
             raise
         finally:
@@ -1342,6 +1418,7 @@ class AgyAcpPool:
                 self._listeners.pop(session_id, None)
                 if run_id is not None:
                     self._active_runs.pop(int(run_id), None)
+                    self._soft_steered_runs.discard(int(run_id))
             self._last_activity.pop(session_id, None)
 
     def shutdown(self):
@@ -1366,6 +1443,7 @@ class DshAcpPool:
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # session_id -> callback(update_dict)
         self._active_runs = {}  # run_id -> session_id
+        self._soft_steered_runs = set()
 
     def _ensure_started(self, binary):
         with self._lock:
@@ -1528,6 +1606,28 @@ class DshAcpPool:
                 rpc.send_notification("session/cancel", {"sessionId": sid})
             except Exception:
                 pass
+
+    def soft_cancel_run(self, run_id):
+        """Cancel active ACP prompt while preserving sessionId/KV cache for immediate steering follow-up."""
+        if run_id is None:
+            return False
+        rid = int(run_id)
+        with self._listeners_lock:
+            sid = self._active_runs.get(rid)
+            if not sid:
+                return False
+            self._soft_steered_runs.add(rid)
+        rpc = self._rpc
+        if rpc is not None and rpc.alive:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": sid})
+                _LOG.info("ACP soft-steer cancel sent: run_id=%s session=%s", rid, sid)
+                return True
+            except Exception:
+                pass
+        with self._listeners_lock:
+            self._soft_steered_runs.discard(rid)
+        return False
 
     def invalidate_session(self, session_key):
         with self._lock:
@@ -1725,7 +1825,8 @@ class DshAcpPool:
                 idle_timeout=idle_limit,
                 get_last_activity=lambda: self._last_activity.get(session_id, time.monotonic()),
             )
-            if not "".join(content_parts).strip():
+            is_soft_steered = run_id is not None and int(run_id) in self._soft_steered_runs
+            if not is_soft_steered and not "".join(content_parts).strip():
                 self._last_activity[session_id] = time.monotonic()
                 resp2 = rpc.send_request(
                     "session/prompt",
@@ -1756,7 +1857,7 @@ class DshAcpPool:
                 with self._lock:
                     self._sessions[session_key] = {
                         "session_id": session_id,
-                        "synced_count": len(conv_msgs) + 1,
+                        "synced_count": len(conv_msgs) if is_soft_steered else (len(conv_msgs) + 1),
                         "workspace_dir": cwd,
                         "model_value": current_val,
                         "model_options": model_options,
@@ -1785,7 +1886,18 @@ class DshAcpPool:
                     self._sessions.clear()
             raise
         except Exception:
-            if session_key:
+            was_soft = run_id is not None and int(run_id) in self._soft_steered_runs
+            if was_soft and session_key and not ephemeral:
+                with self._lock:
+                    self._sessions[session_key] = {
+                        "session_id": session_id,
+                        "synced_count": len(conv_msgs),
+                        "workspace_dir": cwd,
+                        "model_value": current_val,
+                        "model_options": model_options,
+                        "mode_cfg": mode_cfg,
+                    }
+            elif session_key:
                 self.invalidate_session(session_key)
             raise
         finally:
@@ -1793,6 +1905,7 @@ class DshAcpPool:
                 self._listeners.pop(session_id, None)
                 if run_id is not None:
                     self._active_runs.pop(int(run_id), None)
+                    self._soft_steered_runs.discard(int(run_id))
             self._last_activity.pop(session_id, None)
 
     def shutdown(self):
@@ -1817,6 +1930,7 @@ class GenericAcpPool:
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # session_id -> callback(update_dict)
         self._active_runs = {}  # run_id -> (cmd_key, session_id)
+        self._soft_steered_runs = set()
 
     def _ensure_started(self, cmd_argv):
         argv = [str(x) for x in (cmd_argv or []) if str(x).strip()]
@@ -1926,6 +2040,29 @@ class GenericAcpPool:
                 rpc.send_notification("session/cancel", {"sessionId": sid})
             except Exception:
                 pass
+
+    def soft_cancel_run(self, run_id):
+        """Cancel active generic ACP prompt while preserving sessionId for steering follow-up."""
+        if run_id is None:
+            return False
+        rid = int(run_id)
+        with self._listeners_lock:
+            active = self._active_runs.get(rid)
+            if not active:
+                return False
+            self._soft_steered_runs.add(rid)
+        cmd_key, sid = active
+        rpc = self._procs.get(cmd_key)
+        if sid and rpc is not None and rpc.alive:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": sid})
+                _LOG.info("Generic ACP soft-steer cancel sent: run_id=%s session=%s", rid, sid)
+                return True
+            except Exception:
+                pass
+        with self._listeners_lock:
+            self._soft_steered_runs.discard(rid)
+        return False
 
     def invalidate_session(self, session_key):
         with self._lock:
@@ -2104,12 +2241,13 @@ class GenericAcpPool:
                 idle_timeout=idle_limit,
                 get_last_activity=lambda: self._last_activity.get(session_id, time.monotonic()),
             )
+            is_soft_steered = run_id is not None and int(run_id) in self._soft_steered_runs
             usage = _normalize_acp_usage(resp.get("usage")) if isinstance(resp, dict) else {}
             if session_key and not ephemeral:
                 saved_meta = {
                     "session_id": session_id,
                     "external_id": session_id,
-                    "synced_count": len(conv_msgs) + 1,
+                    "synced_count": len(conv_msgs) if is_soft_steered else (len(conv_msgs) + 1),
                     "workspace_dir": cwd,
                 }
                 with self._lock:
@@ -2134,7 +2272,22 @@ class GenericAcpPool:
                 self.invalidate_session(session_key)
             raise
         except Exception:
-            if session_key:
+            was_soft = run_id is not None and int(run_id) in self._soft_steered_runs
+            if was_soft and session_key and not ephemeral:
+                saved_meta = {
+                    "session_id": session_id,
+                    "external_id": session_id,
+                    "synced_count": len(conv_msgs),
+                    "workspace_dir": cwd,
+                }
+                with self._lock:
+                    self._sessions[(cmd_key, session_key)] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
+            elif session_key:
                 self.invalidate_session(session_key)
             raise
         finally:
@@ -2142,6 +2295,7 @@ class GenericAcpPool:
                 self._listeners.pop(session_id, None)
                 if run_id is not None:
                     self._active_runs.pop(int(run_id), None)
+                    self._soft_steered_runs.discard(int(run_id))
             self._last_activity.pop(session_id, None)
 
     def shutdown(self):
@@ -2159,6 +2313,19 @@ CODEX_POOL = CodexAppServerPool()
 AGY_POOL = AgyAcpPool()
 DSH_POOL = DshAcpPool()
 GENERIC_ACP_POOL = GenericAcpPool()
+
+
+def steer_active_cli_run(run_id, text):
+    """Attempt native steer (Codex turn/steer) or soft-steer cancel (ACP preserving sessionId).
+
+    Returns ``"codex_active"``, ``"acp_soft"``, or ``None``.
+    """
+    if CODEX_POOL.steer_run(run_id, text):
+        return "codex_active"
+    for pool in (AGY_POOL, DSH_POOL, GENERIC_ACP_POOL):
+        if pool.soft_cancel_run(run_id):
+            return "acp_soft"
+    return None
 
 
 def shutdown_cli_sessions():

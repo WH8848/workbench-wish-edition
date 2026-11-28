@@ -31,6 +31,7 @@ from catalog import (
     launch_cli_login,
 )
 from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, GENERIC_ACP_POOL, JsonRpcError
+from observability import get_logger
 from quota import (
     _format_codex_quota_bars,
     _read_antigravity_quota,
@@ -46,6 +47,67 @@ from workspace_tools import (
     get_workspace_tool_schemas,
     normalize_permission_mode,
 )
+
+_LOG = get_logger("providers")
+
+_COMPACTION_TAIL_INSTRUCTION = (
+    "请现在作为对话上下文压缩引擎，仅基于上方已有对话内容输出一份精炼、准确、无遗漏的结构化交接摘要。\n"
+    "严格要求：\n"
+    "1. 绝对不要调用任何工具，也不要在输出中提及本次压缩指令本身；\n"
+    "2. 必须完整保留：用户核心目标与约束、已确认的技术方案与结论、涉及的文件路径与关键标识符、未解决的问题或待办；\n"
+    "3. 去除冗长探索过程与重复试错，用清晰中文要点输出，控制在 1200 字以内。"
+)
+
+
+def _estimate_messages_tokens(messages):
+    total = 0
+    for m in messages or []:
+        c = m.get("content")
+        if isinstance(c, str):
+            text = c
+        elif isinstance(c, list):
+            text = " ".join(str(x.get("text") or "") for x in c if isinstance(x, dict))
+        else:
+            text = str(c or "")
+        cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+        other = len(text) - cjk
+        total += int(cjk / 1.45 + other / 3.8) + 8
+    return total
+
+
+def prune_large_tool_results(messages, *, keep_recent=4, min_chars=2400):
+    """Prune oversized early tool outputs before invoking an LLM summarizer.
+
+    Returns ``(new_messages, pruned_count, saved_chars)`` without mutating ``messages``.
+    """
+    if not messages:
+        return [], 0, 0
+    out = [dict(m) for m in messages]
+    cutoff = max(0, len(out) - max(0, int(keep_recent)))
+    pruned = 0
+    saved = 0
+    for idx in range(cutoff):
+        m = out[idx]
+        if m.get("role") != "tool":
+            continue
+        content = m.get("content")
+        if not isinstance(content, str) or len(content) <= int(min_chars):
+            continue
+        if "早期工具输出已自动剪枝" in content:
+            continue
+        orig_len = len(content)
+        head = content[:320].rstrip()
+        tail = content[-220:].lstrip()
+        compact = (
+            f"{head}\n\n"
+            f"...[早期工具输出已自动剪枝，原长 {orig_len} 字符；如需完整内容可按需重新读取]...\n\n"
+            f"{tail}"
+        )
+        if len(compact) < orig_len:
+            m["content"] = compact
+            pruned += 1
+            saved += orig_len - len(compact)
+    return out, pruned, saved
 
 
 def _format_messages_for_cli(messages):
@@ -851,6 +913,39 @@ class HTTPProvider:
         req_rounds = request.get("max_tool_rounds")
         max_rounds = max(1, min(12, int(req_rounds))) if (enable_tools and req_rounds is not None) else (8 if enable_tools else 1)
         dsml_retried = False
+        tool_sig_counts = {}
+        repeat_guard_hits = 0
+        force_finish_next = False
+        drain_steers = request.get("drain_steers")
+        prune_threshold_tokens = int(request.get("prune_threshold_tokens") or 0)
+        if prune_threshold_tokens <= 0:
+            from storage import compute_compaction_threshold
+            trig, _ = compute_compaction_threshold(self.model, self.name)
+            prune_threshold_tokens = max(12000, int(trig * 0.75))
+
+        def _inject_pending_steers():
+            if not callable(drain_steers):
+                return 0
+            try:
+                steers = drain_steers() or []
+            except Exception:
+                steers = []
+            injected = 0
+            for st in steers:
+                st_txt = str(st.get("content") if isinstance(st, dict) else st or "").strip()
+                if not st_txt:
+                    continue
+                req_messages.append({
+                    "role": "user",
+                    "content": f"【用户中途补充/纠偏（请优先按此调整后续步骤，无需从头重来）】\n{st_txt}",
+                })
+                snippet = st_txt[:400]
+                trace.append({"type": "tool", "title": f"中途纠偏 · {st_txt[:60]}", "detail": snippet})
+                if on_event:
+                    on_event({"type": "phase", "phase": "已收到中途纠偏"})
+                    on_event({"type": "tool", "tool_type": "tool", "title": f"中途纠偏 · {st_txt[:60]}", "detail": snippet, "status": "completed"})
+                injected += 1
+            return injected
 
         def _has_dsml_leak(text):
             s = str(text or "")
@@ -862,7 +957,15 @@ class HTTPProvider:
             return s
 
         for round_idx in range(max_rounds):
-            is_last_round = round_idx >= max_rounds - 1
+            _inject_pending_steers()
+            # 续步前先无模型剪枝早期超大工具输出，降低上下文压力与 Token 消耗
+            if round_idx > 0 and _estimate_messages_tokens(req_messages) >= prune_threshold_tokens:
+                pruned_msgs, p_cnt, saved_ch = prune_large_tool_results(req_messages, keep_recent=4, min_chars=2400)
+                if p_cnt > 0:
+                    req_messages = pruned_msgs
+                    _LOG.info("Pruned %d oversized early tool results (saved %d chars) before round %d", p_cnt, saved_ch, round_idx + 1)
+
+            is_last_round = (round_idx >= max_rounds - 1) or force_finish_next
             round_msgs = list(req_messages)
             if enable_tools and is_last_round and trace:
                 round_msgs.append({
@@ -988,6 +1091,23 @@ class HTTPProvider:
                         on_event({"type": "phase", "phase": "调用工具"})
                         on_event({"type": "tool", "tool_type": step_type, "title": label, "status": "running"})
                     result_txt = execute_workspace_tool(ws_dir, tname, parsed_args, permission_mode=perm_mode)
+                    try:
+                        norm_args = json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)
+                    except Exception:
+                        norm_args = str(parsed_args)
+                    sig = (tname, norm_args)
+                    sig_cnt = tool_sig_counts.get(sig, 0) + 1
+                    tool_sig_counts[sig] = sig_cnt
+                    if sig_cnt >= 3:
+                        repeat_guard_hits += 1
+                        result_txt = (
+                            f"{result_txt}\n\n"
+                            f"【系统防循环提醒】你已第 {sig_cnt} 次以完全相同的参数调用 `{tname}`。"
+                            "请勿陷入重复调用死循环；请更换排查思路，或直接基于已有信息输出结论。"
+                        )
+                        _LOG.info("Repeat-tool reminder triggered: %s count=%d", tname, sig_cnt)
+                        if sig_cnt >= 5 or repeat_guard_hits >= 5:
+                            force_finish_next = True
                     snippet = result_txt[:600].strip() if result_txt else ""
                     trace.append({"type": step_type, "title": label, "detail": snippet})
                     if on_event:
@@ -997,6 +1117,7 @@ class HTTPProvider:
                         "tool_call_id": str(tc.get("id") or f"call_{round_idx}_{len(trace)}"),
                         "content": result_txt,
                     })
+                _inject_pending_steers()
                 continue
 
             content = str(turn_res.get("content") or "")
@@ -1137,6 +1258,66 @@ class HTTPProvider:
 
     def _parse_sse_text(self, text, on_event):
         return self._process_sse_lines(text.splitlines(), on_event)
+
+    def summarize_with_prefix_cache(self, messages, *, tools=None, max_tokens=1600, timeout=45):
+        """Summarize conversation by replaying the exact warmed prefix (system + tools + history)
+        and appending the compaction instruction as a trailing user message to preserve KV Cache.
+        """
+        local = _is_local_url(self.base_url)
+        if not self.base_url or not self.model or (not self.api_key and not local):
+            raise ProviderError("configuration", "HTTP 智能摘要需要有效模型配置")
+
+        # 先无模型剪枝早期超大工具输出（若输入中包含 tool 消息）
+        prefix_msgs, pruned_cnt, _ = prune_large_tool_results(messages, keep_recent=2, min_chars=2400)
+        req_msgs = list(prefix_msgs) + [{"role": "user", "content": _COMPACTION_TAIL_INSTRUCTION}]
+
+        payload_body = {
+            "model": self.model,
+            "messages": req_msgs,
+            "max_tokens": int(max_tokens or 1600),
+        }
+        # 故意原样保留 tools schema，确保与刚预热过的请求在前缀 token 序列上字节对齐以命中 KV Cache
+        if tools:
+            payload_body["tools"] = tools
+
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "AI-Workbench-Desktop/2.3",
+        }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        elif local:
+            headers["Authorization"] = "Bearer ollama"
+
+        url = self._endpoint()
+        body = json.dumps(payload_body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=min(self.timeout, timeout)) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            turn = self._parse_json_turn(json.loads(raw))
+        except urllib.error.HTTPError as exc:
+            # 某些不兼容 tools 字段的端点回退一次不带 tools
+            if exc.code == 400 and "tools" in payload_body:
+                payload_body.pop("tools", None)
+                body2 = json.dumps(payload_body, ensure_ascii=False).encode("utf-8")
+                req2 = urllib.request.Request(url, data=body2, headers=headers)
+                with urllib.request.urlopen(req2, timeout=min(self.timeout, timeout)) as resp2:
+                    raw2 = resp2.read().decode("utf-8", errors="replace")
+                turn = self._parse_json_turn(json.loads(raw2))
+            else:
+                raise ProviderError("network", f"HTTP 智能摘要失败（HTTP {exc.code}）") from exc
+        except Exception as exc:
+            raise ProviderError("network", f"HTTP 智能摘要失败：{exc}") from exc
+
+        summary = str(turn.get("content") or "").strip()
+        if not summary:
+            raise ProviderError("invalid_response", "HTTP 智能摘要未返回正文")
+        return {
+            "summary": summary[:4200],
+            "usage": turn.get("usage") or {},
+            "pruned_tools": pruned_cnt,
+        }
 
     def test_connection(self):
         t0 = time.monotonic()

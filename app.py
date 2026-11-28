@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from observability import get_log_dir, get_logger
+from process_guard import assign_process_to_job
 
 _LOG = get_logger("http")
 
@@ -627,6 +628,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 if len(bits) == 4 and bits[3] == "messages":
                     continue_run = bool(data.get("continue_run", True))
                     interrupt = bool(data.get("interrupt", False))
+                    steer = bool(data.get("steer", False))
                     attachments = data.get("attachments") if isinstance(data.get("attachments"), list) else []
                     result = self.engine.add_user_message(
                         run_id,
@@ -634,6 +636,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                         continue_run=continue_run,
                         attachments=attachments,
                         interrupt=interrupt,
+                        steer=steer,
                     )
                     return self._send(200, result)
                 if len(bits) == 4 and bits[3] == "actions":
@@ -1184,26 +1187,35 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         import time as _time
         t0 = _time.monotonic()
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd),
                 shell=True,
-                capture_output=True,
-                timeout=timeout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 creationflags=flags,
             )
+            assign_process_to_job(proc)
+            raw_out, raw_err = proc.communicate(timeout=timeout)
             dur_ms = int((_time.monotonic() - t0) * 1000)
             return self._send(200, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "command": cmd,
                 "cwd": str(cwd),
-                "stdout": _decode_process_bytes(proc.stdout)[:24000],
-                "stderr": _decode_process_bytes(proc.stderr)[:12000],
+                "stdout": _decode_process_bytes(raw_out)[:24000],
+                "stderr": _decode_process_bytes(raw_err)[:12000],
                 "duration_ms": dur_ms,
             })
         except subprocess.TimeoutExpired as exc:
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
             dur_ms = int((_time.monotonic() - t0) * 1000)
             return self._send(200, {
                 "ok": False,

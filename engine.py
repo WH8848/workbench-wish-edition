@@ -9,15 +9,15 @@ import zipfile
 from pathlib import Path
 
 from checkpoints import capture_checkpoint, get_project_memory_prompt
-from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, GENERIC_ACP_POOL, shutdown_cli_sessions
+from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, GENERIC_ACP_POOL, shutdown_cli_sessions, steer_active_cli_run
 from extensions import get_enabled_rules_prompt, get_enabled_skills_prompt
 from notifier import APP_NAME, notify_windows
 from observability import get_logger
-from providers import ProviderError, get_provider_capabilities, provider_for
+from providers import HTTPProvider, ProviderError, get_provider_capabilities, provider_for
 
 _LOG = get_logger("engine")
 from storage import compute_compaction_threshold, estimate_tokens
-from workspace_tools import normalize_permission_mode
+from workspace_tools import get_workspace_tool_schemas, normalize_permission_mode
 
 
 PERMISSION_PROMPT_HINTS = {
@@ -593,6 +593,9 @@ class TaskEngine:
         self._notice_seq = 0
         self._cp_lock = threading.Lock()
         self._cp_threads = []
+        self._steer_lock = threading.Lock()
+        self._steer_queues = {}  # run_id -> list[{"content": str}]
+        self._active_http_runs = set()
         self.stop_event = threading.Event()
         self.workers = []
         for idx in range(4):
@@ -830,6 +833,34 @@ class TaskEngine:
             self._cp_threads.append(t)
         t.start()
 
+    def _drain_steers(self, run_id):
+        with self._steer_lock:
+            items = self._steer_queues.pop(int(run_id), [])
+        return items
+
+    def _clear_steers(self, run_id):
+        with self._steer_lock:
+            self._steer_queues.pop(int(run_id), None)
+
+    def _publish_steer_phase(self, run_id, label):
+        rid = int(run_id)
+        pub = None
+        with self.stream_lock:
+            cur = self.active_streams.get(rid)
+            if cur:
+                cur["stage_status"] = label
+                pub = ("stream_phase", {
+                    "run_id": rid,
+                    "attempt_id": cur["attempt_id"],
+                    "stage_status": label,
+                    "owner_name": cur["owner_name"],
+                    "role": cur["role"],
+                    "phase": cur["phase"],
+                    "started_at": cur["started_at"],
+                })
+        if pub:
+            self.events.publish(pub[0], pub[1])
+
     def invalidate_cli_sessions(self, run_id, workspace_dir=""):
         key = f"run:{run_id}:direct:{str(workspace_dir or '').strip()}"
         CODEX_POOL.cancel_run(run_id)
@@ -1061,7 +1092,47 @@ class TaskEngine:
         self._emit_run_updated(run_id, f"action:{action}")
         return self.enrich_run(self.storage.get_run(run_id))
 
-    def compact_run(self, run_id, keep_recent=6, auto=False, force=False, reason_label=""):
+    def _try_http_llm_summary(self, run, to_compact, prev_summary=""):
+        """Attempt prefix-cache-reusing LLM summary when the active member uses HTTP API."""
+        members = run.get("members") or []
+        if not members:
+            return None
+        member = members[0] if run.get("mode") == "direct" else self._member_for_phase(members, run.get("phase") or "coordinator")
+        if self._resolve_member_provider_kind(member) != "http":
+            return None
+        try:
+            prov = provider_for(member, self.storage)
+        except Exception:
+            return None
+        if not isinstance(prov, HTTPProvider):
+            return None
+        prefix_handle = self.storage.get_cli_session_handle(run["id"], "http_prefix")
+        base_system = str((prefix_handle or {}).get("base_system") or "").strip()
+        prefix_msgs = []
+        if base_system:
+            prefix_msgs.append({"role": "system", "content": base_system})
+        if prev_summary:
+            prefix_msgs.append({"role": "user", "content": f"以下是此前的早期对话压缩摘要，请作为背景延续：\n\n{prev_summary}"})
+        for m in to_compact:
+            role = "user" if m.get("sender_type") == "user" else "assistant"
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                prefix_msgs.append({"role": role, "content": txt})
+        if len(prefix_msgs) < 2:
+            return None
+        ws_dir = str(run.get("workspace_dir") or "").strip()
+        perm_mode = self._current_permission_mode()
+        tools = get_workspace_tool_schemas(perm_mode) if (ws_dir and Path(ws_dir).is_dir()) else None
+        try:
+            res = prov.summarize_with_prefix_cache(prefix_msgs, tools=tools, max_tokens=1600, timeout=45)
+            txt = str((res or {}).get("summary") or "").strip()
+            if txt:
+                return res
+        except Exception as exc:
+            _LOG.info("HTTP LLM summary fallback to local structured summary: %s", exc)
+        return None
+
+    def compact_run(self, run_id, keep_recent=6, auto=False, force=False, reason_label="", use_llm=True):
         """Losslessly compact earlier messages into run.context_summary without deleting chat history."""
         run = self.storage.get_run(run_id)
         if not run:
@@ -1108,12 +1179,24 @@ class TaskEngine:
 
         prev_summary = str(run.get("context_summary") or "")
         before_tok = estimate_tokens(prev_summary) + sum(estimate_tokens(m.get("content", "")) + 8 for m in to_compact)
-        new_summary = _build_structured_summary(
-            to_compact,
-            prev_summary=prev_summary,
-            heading="早期对话压缩摘要（原始记录仍保留在界面历史中）",
-            max_chars=4200,
-        )
+        summary_method = "local"
+        llm_usage = {}
+        new_summary = ""
+        if use_llm:
+            llm_res = self._try_http_llm_summary(run, to_compact, prev_summary=prev_summary)
+            if isinstance(llm_res, dict) and llm_res.get("summary"):
+                cand = "【早期对话智能摘要（已复用缓存前缀；原始记录仍保留在界面历史中）】\n\n" + str(llm_res["summary"]).strip()
+                if estimate_tokens(cand) < before_tok or force:
+                    new_summary = cand
+                    summary_method = "llm_prefix_cache"
+                    llm_usage = llm_res.get("usage") or {}
+        if not new_summary:
+            new_summary = _build_structured_summary(
+                to_compact,
+                prev_summary=prev_summary,
+                heading="早期对话压缩摘要（原始记录仍保留在界面历史中）",
+                max_chars=4200,
+            )
         after_tok = estimate_tokens(new_summary)
         saved_tok = max(0, before_tok - after_tok)
         new_until = int(to_compact[-1]["id"])
@@ -1126,7 +1209,8 @@ class TaskEngine:
         # 压缩后刷新持久 CLI 会话，让下一次调用真正以轻量上下文启动
         self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
         prefix = reason_label or ("已自动压缩" if auto else "已压缩")
-        notice = f"—— {prefix}早期 {len(to_compact)} 条对话（约 {_format_tok_compact(before_tok)} → {_format_tok_compact(after_tok)} tokens）——"
+        tag = "（LLM 智能摘要）" if summary_method == "llm_prefix_cache" else ""
+        notice = f"—— {prefix}早期 {len(to_compact)} 条对话{tag}（约 {_format_tok_compact(before_tok)} → {_format_tok_compact(after_tok)} tokens）——"
         self.storage.add_message(run_id, "system", "系统", notice, message_type="compaction")
         self._emit_run_updated(run_id, "compact")
         updated = self.enrich_run(self.storage.get_run(run_id))
@@ -1136,7 +1220,9 @@ class TaskEngine:
             "saved_tokens": saved_tok,
             "before_tokens": before_tok,
             "after_tokens": after_tok,
-            "message": f"{prefix}早期 {len(to_compact)} 条对话，节省约 {_format_tok_compact(saved_tok)} tokens",
+            "summary_method": summary_method,
+            "summary_usage": llm_usage,
+            "message": f"{prefix}早期 {len(to_compact)} 条对话{tag}，节省约 {_format_tok_compact(saved_tok)} tokens",
             "run": updated,
         }
 
@@ -1224,7 +1310,7 @@ class TaskEngine:
         )
         self.enqueue(run_id)
 
-    def add_user_message(self, run_id, content, continue_run=True, attachments=None, interrupt=False):
+    def add_user_message(self, run_id, content, continue_run=True, attachments=None, interrupt=False, steer=False):
         run = self.storage.get_run(run_id)
         if not run:
             raise KeyError(run_id)
@@ -1236,6 +1322,8 @@ class TaskEngine:
             has_img = any(a.get("kind") == "image" for a in clean_att)
             content = "请查看并分析这些图片" if has_img else "请查看并分析这些文件"
         meta = {"attachments": clean_att} if clean_att else {}
+        if steer and run["status"] in ("running", "queued"):
+            meta["steered"] = True
         is_new_collab_round = (
             continue_run
             and run["mode"] == "collaboration"
@@ -1268,8 +1356,60 @@ class TaskEngine:
             return self.enrich_run(self.storage.get_run(run_id))
 
         if run["status"] in ("running", "queued"):
+            if steer:
+                rid = int(run_id)
+                # 路径 1：HTTP 工具循环正在运行 -> 直接塞入步间 Steer 队列，不打断当前轮
+                with self._steer_lock:
+                    http_active = rid in self._active_http_runs
+                    if http_active:
+                        self._steer_queues.setdefault(rid, []).append({"content": content})
+                if http_active:
+                    self._publish_steer_phase(rid, "已收到中途纠偏")
+                    self._emit_run_updated(rid, "steer")
+                    enriched = self.enrich_run(self.storage.get_run(rid))
+                    if isinstance(enriched, dict):
+                        enriched["steer_mode"] = "http_active"
+                    return enriched
+
+                # 路径 2：Codex 原生 turn/steer 或 ACP 保留 sessionId 软取消续发
+                cli_mode = steer_active_cli_run(rid, content)
+                if cli_mode == "codex_active":
+                    self._publish_steer_phase(rid, "已中途纠偏 (Codex)")
+                    self._emit_run_updated(rid, "steer")
+                    enriched = self.enrich_run(self.storage.get_run(rid))
+                    if isinstance(enriched, dict):
+                        enriched["steer_mode"] = "codex_active"
+                    return enriched
+                if cli_mode == "acp_soft":
+                    # 保留 ACP sessionId 与远端 KV Cache，仅清旧流并立即无缝续发纠偏消息
+                    with self.stream_lock:
+                        self.active_streams.pop(rid, None)
+                    self.events.publish("stream_end", {"run_id": rid})
+                    self.storage.update_run(
+                        rid,
+                        status="queued",
+                        current_attempt=0,
+                        pending_question=None,
+                        last_error=None,
+                    )
+                    self._emit_run_updated(rid, "steer")
+                    threading.Thread(
+                        target=self._run_immediate,
+                        args=(rid,),
+                        name=f"ai-workbench-steer-{rid}",
+                        daemon=True,
+                    ).start()
+                    enriched = self.enrich_run(self.storage.get_run(rid))
+                    if isinstance(enriched, dict):
+                        enriched["steer_mode"] = "acp_soft"
+                    return enriched
+
+                # 兜底：若尚在队列中未进入具体 Provider，或为模拟模型，回落到立即发送
+                interrupt = True
+
             if interrupt:
                 # 立即发送：使当前正在执行的旧尝试失效，并立刻拉起新一轮响应（不阻塞等待旧请求结束）
+                self._clear_steers(run_id)
                 self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
                 with self.stream_lock:
                     self.active_streams.pop(int(run_id), None)
@@ -1424,27 +1564,39 @@ class TaskEngine:
             )
             timer.reset_start()
             t0 = timer.started_mono
+            p_kind_collab = self._resolve_member_provider_kind(member)
+            if p_kind_collab == "http":
+                request["drain_steers"] = lambda rid=run_id: self._drain_steers(rid)
+                with self._steer_lock:
+                    self._active_http_runs.add(int(run_id))
             try:
-                result = provider_for(member, self.storage).complete(request, on_event=on_event)
-            except ProviderError as first_exc:
-                if _is_context_overflow_error(first_exc):
-                    cres = self.compact_run(
-                        run_id,
-                        keep_recent=2,
-                        auto=True,
-                        force=True,
-                        reason_label="超出模型上下文窗口，自动深度压缩重试",
-                    )
-                    if cres.get("compacted"):
-                        run = self.storage.get_run(run_id) or run
-                        request = self._request(run, phase, member, attempt_no)
-                        timer.reset_start()
-                        t0 = timer.started_mono
-                        result = provider_for(member, self.storage).complete(request, on_event=on_event)
+                try:
+                    result = provider_for(member, self.storage).complete(request, on_event=on_event)
+                except ProviderError as first_exc:
+                    if _is_context_overflow_error(first_exc):
+                        cres = self.compact_run(
+                            run_id,
+                            keep_recent=2,
+                            auto=True,
+                            force=True,
+                            reason_label="超出模型上下文窗口，自动深度压缩重试",
+                        )
+                        if cres.get("compacted"):
+                            run = self.storage.get_run(run_id) or run
+                            request = self._request(run, phase, member, attempt_no)
+                            if p_kind_collab == "http":
+                                request["drain_steers"] = lambda rid=run_id: self._drain_steers(rid)
+                            timer.reset_start()
+                            t0 = timer.started_mono
+                            result = provider_for(member, self.storage).complete(request, on_event=on_event)
+                        else:
+                            raise
                     else:
                         raise
-                else:
-                    raise
+            finally:
+                if p_kind_collab == "http":
+                    with self._steer_lock:
+                        self._active_http_runs.discard(int(run_id))
             timing_stats = timer.finalize()
             duration_ms = timing_stats["duration_ms"]
             usage = dict(result.get("usage") or {}) if isinstance(result.get("usage"), dict) else {}
@@ -1788,27 +1940,38 @@ class TaskEngine:
             )
             timer.reset_start()
             t0 = timer.started_mono
+            if p_kind == "http":
+                request["drain_steers"] = lambda rid=run_id: self._drain_steers(rid)
+                with self._steer_lock:
+                    self._active_http_runs.add(int(run_id))
             try:
-                result = provider_for(member, self.storage).complete(request, on_event=on_event)
-            except ProviderError as first_exc:
-                if _is_context_overflow_error(first_exc):
-                    cres = self.compact_run(
-                        run_id,
-                        keep_recent=2,
-                        auto=True,
-                        force=True,
-                        reason_label="超出模型上下文窗口，自动深度压缩重试",
-                    )
-                    if cres.get("compacted"):
-                        run = self.storage.get_run(run_id) or run
-                        request, last_user_preview = _build_direct_payload(run)
-                        timer.reset_start()
-                        t0 = timer.started_mono
-                        result = provider_for(member, self.storage).complete(request, on_event=on_event)
+                try:
+                    result = provider_for(member, self.storage).complete(request, on_event=on_event)
+                except ProviderError as first_exc:
+                    if _is_context_overflow_error(first_exc):
+                        cres = self.compact_run(
+                            run_id,
+                            keep_recent=2,
+                            auto=True,
+                            force=True,
+                            reason_label="超出模型上下文窗口，自动深度压缩重试",
+                        )
+                        if cres.get("compacted"):
+                            run = self.storage.get_run(run_id) or run
+                            request, last_user_preview = _build_direct_payload(run)
+                            if p_kind == "http":
+                                request["drain_steers"] = lambda rid=run_id: self._drain_steers(rid)
+                            timer.reset_start()
+                            t0 = timer.started_mono
+                            result = provider_for(member, self.storage).complete(request, on_event=on_event)
+                        else:
+                            raise
                     else:
                         raise
-                else:
-                    raise
+            finally:
+                if p_kind == "http":
+                    with self._steer_lock:
+                        self._active_http_runs.discard(int(run_id))
             timing_stats = timer.finalize()
             duration_ms = timing_stats["duration_ms"]
             usage = dict(result.get("usage") or {}) if isinstance(result.get("usage"), dict) else {}

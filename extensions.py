@@ -814,15 +814,97 @@ def delete_workbench_skill(storage, skill_id):
     return True
 
 
+def _norm_ext_key(name):
+    return str(name or "").strip().lower()
+
+
+def _resolve_layered_extensions(wb_skills, ws_skills, a_skills, ws_rules, a_rules):
+    """Apply nearest-layer-wins shadowing: workspace > workbench > global plugin.
+
+    Returns dict with active lists (deduplicated) and mutated item copies carrying
+    ``shadowed_by`` for items overridden by a nearer enabled layer.
+    """
+    ws_s = [dict(x) for x in (ws_skills or [])]
+    wb_s = [dict(x) for x in (wb_skills or [])]
+    ag_s = [dict(x) for x in (a_skills or [])]
+    ws_r = [dict(x) for x in (ws_rules or [])]
+    ag_r = [dict(x) for x in (a_rules or [])]
+
+    skill_winners = {}  # norm_name -> layer_label
+    active_ws_skills = []
+    active_wb_skills = []
+    active_ag_skills = []
+
+    for s in ws_s:
+        key = _norm_ext_key(s.get("name"))
+        if s.get("shared_inject") and s.get("enabled") and key:
+            if key not in skill_winners:
+                skill_winners[key] = "当前项目"
+                active_ws_skills.append(s)
+            else:
+                s["shadowed_by"] = skill_winners[key]
+
+    for s in wb_s:
+        key = _norm_ext_key(s.get("name"))
+        if s.get("enabled") and s.get("content") and key:
+            if key in skill_winners:
+                s["shadowed_by"] = skill_winners[key]
+            else:
+                skill_winners[key] = "工作台共享"
+                active_wb_skills.append(s)
+
+    for s in ag_s:
+        key = _norm_ext_key(s.get("name"))
+        if s.get("shared_inject") and s.get("enabled") and key:
+            if key in skill_winners:
+                s["shadowed_by"] = skill_winners[key]
+            else:
+                skill_winners[key] = "全局插件"
+                active_ag_skills.append(s)
+
+    rule_winners = {}
+    active_rules = []
+    for r in ws_r:
+        key = _norm_ext_key(r.get("name"))
+        if r.get("enabled") and r.get("shared_inject") and r.get("content") and r.get("trigger", "always_on") == "always_on":
+            if key and key in rule_winners:
+                r["shadowed_by"] = rule_winners[key]
+            else:
+                if key:
+                    rule_winners[key] = "当前项目"
+                active_rules.append(r)
+
+    for r in ag_r:
+        key = _norm_ext_key(r.get("name"))
+        if r.get("enabled") and r.get("shared_inject") and r.get("content") and r.get("trigger", "always_on") == "always_on":
+            if key and key in rule_winners:
+                r["shadowed_by"] = rule_winners[key]
+            else:
+                if key:
+                    rule_winners[key] = "全局规则"
+                active_rules.append(r)
+
+    return {
+        "ws_skills": ws_s,
+        "wb_skills": wb_s,
+        "a_skills": ag_s,
+        "ws_rules": ws_r,
+        "a_rules": ag_r,
+        "active_wb_skills": active_wb_skills,
+        "active_progressive_skills": active_ws_skills + active_ag_skills,
+        "active_rules": active_rules,
+    }
+
+
 def get_enabled_rules_prompt(storage, provider_kind="", workspace_dir=None):
-    """Build Markdown block of enabled global, user-plugin & workspace rules for non-Antigravity engines."""
+    """Build Markdown block of enabled global, user-plugin & workspace rules (workspace shadows global)."""
     # Antigravity (agy) 原生已加载 ~/.gemini/config/rules、plugins/*/rules 与 .agents/rules，跳过重复注入节省 Token
     if str(provider_kind or "").strip().lower() == "gemini_cli":
         return ""
     _, _, _, agy_rules = _discover_antigravity(storage)
     _, _, ws_rules = _discover_workspace_extensions(workspace_dir, storage)
-    rules = agy_rules + ws_rules
-    enabled = [r for r in rules if r.get("enabled") and r.get("shared_inject") and r.get("content") and r.get("trigger", "always_on") == "always_on"]
+    resolved = _resolve_layered_extensions([], [], [], ws_rules, agy_rules)
+    enabled = resolved["active_rules"]
     if not enabled:
         return ""
     blocks = []
@@ -843,22 +925,15 @@ def get_enabled_rules_prompt(storage, provider_kind="", workspace_dir=None):
 
 
 def get_enabled_skills_prompt(storage, provider_kind="", workspace_dir=None):
-    """Build prompt block: inline workbench skills + progressive index for file-based plugin/workspace skills."""
-    wb_enabled = [s for s in list_workbench_skills(storage) if s["enabled"] and s["content"]]
-    progressive_skills = []
-    # Antigravity (agy) 原生已渐进加载 ~/.gemini/config/plugins/*/skills 与 .agents/skills，仅注入给非 agy 引擎避免重复
-    if str(provider_kind or "").strip().lower() != "gemini_cli":
-        _, _, a_skills, _ = _discover_antigravity(storage)
-        _, ws_skills, _ = _discover_workspace_extensions(workspace_dir, storage)
-        seen_names = set()
-        for s in ws_skills + a_skills:
-            if not (s.get("shared_inject") and s.get("enabled")):
-                continue
-            key = str(s.get("name") or "").lower()
-            if key in seen_names:
-                continue
-            seen_names.add(key)
-            progressive_skills.append(s)
+    """Build prompt block with layered shadowing: workspace > workbench > global plugin."""
+    wb_skills = list_workbench_skills(storage)
+    # Antigravity (agy) 原生已渐进加载 ~/.gemini/config/plugins/*/skills 与 .agents/skills
+    is_agy = str(provider_kind or "").strip().lower() == "gemini_cli"
+    _, _, a_skills, _ = ([], [], [], []) if is_agy else _discover_antigravity(storage)
+    _, ws_skills, _ = _discover_workspace_extensions(workspace_dir, storage)
+    resolved = _resolve_layered_extensions(wb_skills, ws_skills, a_skills, [], [])
+    wb_enabled = resolved["active_wb_skills"]
+    progressive_skills = [] if is_agy else resolved["active_progressive_skills"]
 
     sections = []
     if wb_enabled:
@@ -881,20 +956,18 @@ def get_enabled_skills_prompt(storage, provider_kind="", workspace_dir=None):
 
 
 def get_injected_context_tokens(storage, workspace_dir=None):
-    """Estimate actual per-turn tokens of enabled rules + inline workbench skills + progressive skill indexes."""
+    """Estimate actual per-turn tokens of active (non-shadowed) rules + skills."""
     wb_skills = list_workbench_skills(storage)
     _, _, a_skills, a_rules = _discover_antigravity(storage)
     _, ws_skills, ws_rules = _discover_workspace_extensions(workspace_dir, storage)
+    resolved = _resolve_layered_extensions(wb_skills, ws_skills, a_skills, ws_rules, a_rules)
     total = 0
-    for s in wb_skills:
-        if s.get("enabled"):
-            total += int(s.get("tokens") or 0)
-    for s in ws_skills + a_skills:
-        if s.get("shared_inject") and s.get("enabled"):
-            total += int(s.get("tokens") or 0)
-    for r in a_rules + ws_rules:
-        if r.get("shared_inject") and r.get("enabled"):
-            total += int(r.get("tokens") or 0)
+    for s in resolved["active_wb_skills"]:
+        total += int(s.get("tokens") or 0)
+    for s in resolved["active_progressive_skills"]:
+        total += int(s.get("tokens") or 0)
+    for r in resolved["active_rules"]:
+        total += int(r.get("tokens") or 0)
     return total
 
 
@@ -905,26 +978,24 @@ def list_extensions(storage, workspace_dir=None):
     d_apps, d_mcps, d_skills = _discover_dsh()
     ws_mcps, ws_skills, ws_rules = _discover_workspace_extensions(workspace_dir, storage)
 
+    resolved = _resolve_layered_extensions(wb_skills, ws_skills, a_skills, ws_rules, a_rules)
     apps = c_apps + a_apps + d_apps
     mcps = ws_mcps + c_mcps + a_mcps + d_mcps
-    skills = wb_skills + ws_skills + a_skills + c_skills + d_skills
-    rules = ws_rules + a_rules
+    skills = resolved["wb_skills"] + resolved["ws_skills"] + resolved["a_skills"] + c_skills + d_skills
+    rules = resolved["ws_rules"] + resolved["a_rules"]
 
     dsh_bin = find_cli_binary("dsh")
     providers = storage.list_providers(include_secrets=False)
     dsh_enabled_in_wb = any((p.get("kind") == "dsh_cli" or p.get("preset") == "dsh_cli") for p in providers)
 
     budget_items = []
-    for r in rules:
-        if r.get("shared_inject") and r.get("enabled"):
-            budget_items.append({"id": r["id"], "name": f"规则：{r['name']}", "tokens": int(r.get("tokens") or 0)})
-    for s in wb_skills:
-        if s["enabled"]:
-            budget_items.append({"id": s["id"], "name": f"技能：{s['name']}", "tokens": int(s.get("tokens") or 0)})
-    for s in ws_skills + a_skills:
-        if s.get("shared_inject") and s.get("enabled"):
-            tag = "仓库按需技能" if s.get("scope") == "workspace" else "按需技能索引"
-            budget_items.append({"id": s["id"], "name": f"{tag}：{s['name']}", "tokens": int(s.get("tokens") or 0)})
+    for r in resolved["active_rules"]:
+        budget_items.append({"id": r["id"], "name": f"规则：{r['name']}", "tokens": int(r.get("tokens") or 0)})
+    for s in resolved["active_wb_skills"]:
+        budget_items.append({"id": s["id"], "name": f"技能：{s['name']}", "tokens": int(s.get("tokens") or 0)})
+    for s in resolved["active_progressive_skills"]:
+        tag = "仓库按需技能" if s.get("scope") == "workspace" else "按需技能索引"
+        budget_items.append({"id": s["id"], "name": f"{tag}：{s['name']}", "tokens": int(s.get("tokens") or 0)})
     budget_used = sum(x["tokens"] for x in budget_items)
 
     return {

@@ -99,6 +99,7 @@ export function renderChips(box, list) {
       box.appendChild(chip);
     }
   });
+  if (box === $("#attach-chips")) updateSendButtonVisual();
 }
 
 export async function submitHomePrompt() {
@@ -265,11 +266,12 @@ export function renderRunDetail(run) {
   if (msgInput) {
     msgInput.placeholder = isBusy
       ? (state.sendMode === "now"
-          ? "AI 正在回复中（当前：直接发送 · 发送将插队立即执行，Shift+Enter 换行）"
+          ? "AI 正在回复中（直接发送将中途纠偏；空输入点右侧 ■ 可停止）"
           : "AI 正在回复中（当前：排队等待 · 发送将排队等本轮完成后自动发出）")
       : "继续追问，支持 Ctrl+V 粘贴或拖入图片/文件…（Enter 发送，Shift+Enter 换行）";
   }
   renderSendModeToggle();
+  updateSendButtonVisual();
   renderQueuedPanel();
   maybeDispatchNextQueued(run);
 }
@@ -1039,6 +1041,31 @@ export async function maybeDispatchNextQueued(run) {
   }
 }
 
+export function updateSendButtonVisual() {
+  const btn = $("#send-now-btn");
+  if (!btn) return;
+  const isBusy = Boolean(state.selectedRun && (state.selectedRun.status === "running" || state.selectedRun.status === "queued"));
+  const hasDraft = Boolean($("#message")?.value.trim() || state.attachments.length);
+  if (isBusy && !hasDraft) {
+    btn.classList.add("is-stop");
+    btn.dataset.btnMode = "stop";
+    btn.title = "停止当前生成";
+    btn.setAttribute("aria-label", "停止当前生成");
+    if (!btn.querySelector(".send-stop-sq")) {
+      btn.innerHTML = '<span class="send-stop-sq" aria-hidden="true"></span>';
+    }
+  } else {
+    btn.classList.remove("is-stop");
+    btn.dataset.btnMode = "send";
+    btn.textContent = "↑";
+    const title = isBusy
+      ? (state.sendMode === "now" ? "中途纠偏 / 直接发送（Enter）" : "加入排队等待（Enter）")
+      : "发送消息（Enter）";
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+  }
+}
+
 export function renderSendModeToggle() {
   const btn = $("#send-mode-btn");
   const lbl = $("#send-mode-label");
@@ -1047,7 +1074,7 @@ export function renderSendModeToggle() {
   lbl.textContent = isNow ? "直接发送" : "排队等待";
   btn.classList.toggle("is-direct", isNow);
   btn.title = isNow
-    ? "当前：直接发送（AI 回复中也会立即插队发送）· 点击切换为「排队等待」"
+    ? "当前：直接发送（AI 回复中自动走中途纠偏，不丢上下文）· 点击切换为「排队等待」"
     : "当前：排队等待（AI 回复中自动排队，完成后发出；空闲时直接发出）· 点击切换为「直接发送」";
 }
 
@@ -1055,8 +1082,9 @@ export function toggleSendMode() {
   state.sendMode = state.sendMode === "now" ? "queue" : "now";
   localStorage.setItem(STORAGE_SEND_MODE, state.sendMode);
   renderSendModeToggle();
+  updateSendButtonVisual();
   if (state.selectedRun) renderRunDetail(state.selectedRun);
-  showToast(state.sendMode === "now" ? "已切换为：直接发送" : "已切换为：排队等待", 1400);
+  showToast(state.sendMode === "now" ? "已切换为：直接发送（运行中自动中途纠偏）" : "已切换为：排队等待", 1600);
 }
 
 export function enqueueComposerMessage() {
@@ -1074,6 +1102,7 @@ export function enqueueComposerMessage() {
   renderChips($("#attach-chips"), state.attachments);
   localStorage.removeItem(STORAGE_DRAFT_PREFIX + state.selectedId);
   renderQueuedPanel();
+  updateSendButtonVisual();
   input.focus();
   showToast(isBusy ? `已加入排队等待（第 ${q.length} 条），当前回复完自动发出` : `已加入待发送队列（共 ${q.length} 条）`, 2000);
 }
@@ -1084,12 +1113,14 @@ export async function sendMessagePayload(content, attachments, interrupt) {
   if (nowBtn) nowBtn.disabled = true;
   try {
     const isBusy = state.selectedRun && (state.selectedRun.status === "running" || state.selectedRun.status === "queued");
+    const wantSteer = Boolean(interrupt && isBusy);
     const run = await api(`/api/runs/${state.selectedId}/messages`, {
       method: "POST",
       body: JSON.stringify({
         content,
         continue_run: true,
-        interrupt: Boolean(interrupt && isBusy),
+        interrupt: false,
+        steer: wantSteer,
         attachments: attachments || [],
       }),
     });
@@ -1099,35 +1130,50 @@ export async function sendMessagePayload(content, attachments, interrupt) {
         body: JSON.stringify({ action: "start" }),
       });
     }
-    if (interrupt && isBusy) showToast("已插队直接发送", 1600);
+    if (wantSteer) {
+      const sm = run?.steer_mode;
+      if (sm === "http_active") showToast("已中途纠偏，AI 将在下一步直接调整", 1800);
+      else if (sm === "codex_active") showToast("已中途纠偏（Codex 原生 steer）", 1800);
+      else if (sm === "acp_soft") showToast("已保留会话缓存并切换为新指令继续", 1800);
+      else showToast("已直接发送", 1600);
+    }
     await loadRuns(true);
   } catch (err) {
     showToast(err.message);
   } finally {
     if (nowBtn) nowBtn.disabled = false;
+    updateSendButtonVisual();
     $("#message")?.focus();
   }
 }
 
-export async function submitUserMessage(explicitMode = null) {
+export async function submitUserMessage(explicitMode = null, { allowStop = false } = {}) {
   if (!state.selectedId) return;
   const isBusy = state.selectedRun && (state.selectedRun.status === "running" || state.selectedRun.status === "queued");
+  const input = $("#message");
+  const rawContent = input.value.trim();
+  const atts = state.attachments.slice();
+  // 仿 DSH 动态按钮：AI 回复中且输入框为空时，点击 ■ 按钮直接停止生成
+  if (!rawContent && !atts.length) {
+    if (allowStop && isBusy) {
+      await sendAction("stop");
+      updateSendButtonVisual();
+    }
+    return;
+  }
   const mode = explicitMode || state.sendMode;
   // 排队等待模式下：仅在 AI 正在回复时入队；空闲时直接发送
   if (mode === "queue" && isBusy) {
     enqueueComposerMessage();
     return;
   }
-  const input = $("#message");
-  const rawContent = input.value.trim();
-  const atts = state.attachments.slice();
-  if (!rawContent && !atts.length) return;
   const content = rawContent || (atts.some((a) => a.kind === "image") ? "请查看并分析这些图片" : "请查看并分析这些文件");
 
   input.value = "";
   state.attachments = [];
   renderChips($("#attach-chips"), state.attachments);
   localStorage.removeItem(STORAGE_DRAFT_PREFIX + state.selectedId);
+  updateSendButtonVisual();
   await sendMessagePayload(content, atts, true);
 }
 
@@ -1136,8 +1182,10 @@ export function saveDraft() {
   const val = $("#message").value;
   if (val) localStorage.setItem(STORAGE_DRAFT_PREFIX + state.selectedId, val);
   else localStorage.removeItem(STORAGE_DRAFT_PREFIX + state.selectedId);
+  updateSendButtonVisual();
 }
 
 export function restoreDraft(runId) {
   $("#message").value = localStorage.getItem(STORAGE_DRAFT_PREFIX + runId) || "";
+  updateSendButtonVisual();
 }
