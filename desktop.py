@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("AI_WORKBENCH_QUIET", "1")
 
 from app import make_server
+from cli_sessions import shutdown_cli_sessions
 
 
 WM_NCLBUTTONDOWN = 0x00A1
@@ -280,11 +281,15 @@ def main():
         return 1
     finally:
         try:
-            server.shutdown()
+            shutdown_cli_sessions()
         except Exception:
             pass
         try:
             server.engine.shutdown()
+        except Exception:
+            pass
+        try:
+            server.shutdown()
         except Exception:
             pass
         try:

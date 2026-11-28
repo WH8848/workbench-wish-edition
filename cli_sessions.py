@@ -571,7 +571,7 @@ class CodexAppServerPool:
         if effort in ("low", "medium", "high", "xhigh"):
             turn_params["effort"] = effort
 
-        ev_q = queue.Queue(maxsize=2048)
+        ev_q = queue.Queue()
         self._thread_modes[thread_id] = perm_mode
         with self._listeners_lock:
             self._listeners[thread_id] = ev_q
@@ -592,6 +592,7 @@ class CodexAppServerPool:
                 if not (trace and trace[-1].get("type") == "reasoning" and trace[-1].get("text") == seg):
                     trace.append({"type": "reasoning", "text": seg})
 
+        active_turn_id = ""
         try:
             turn_res = rpc.send_request("turn/start", turn_params, timeout=20.0)
             turn_obj = turn_res.get("turn") if isinstance(turn_res, dict) else None
@@ -606,21 +607,30 @@ class CodexAppServerPool:
 
             started_at = time.monotonic()
             last_activity = started_at
-            idle_limit = max(180.0, float(timeout))
+            last_heartbeat = started_at
+            base_idle = 480.0 if effort in ("high", "xhigh") else 300.0
+            idle_limit = max(base_idle, float(timeout))
             max_total = max(1800.0, idle_limit * 3.0)
             while True:
                 now = time.monotonic()
-                if (now - last_activity) > idle_limit:
+                idle_sec = now - last_activity
+                if idle_sec > idle_limit:
                     raise TimeoutError(f"Codex app-server 长时间无响应（已静默 >{int(idle_limit)} 秒）")
                 if (now - started_at) > max_total:
                     raise TimeoutError(f"Codex app-server 任务总耗时超过上限（>{int(max_total)} 秒）")
                 if not rpc.alive:
                     raise RuntimeError("Codex app-server 进程意外退出")
+                if on_event and idle_sec >= 45.0 and (now - last_heartbeat) >= 30.0:
+                    last_heartbeat = now
+                    mins, secs = divmod(int(idle_sec), 60)
+                    wait_txt = f"{mins}分{secs:02d}秒" if mins else f"{secs}秒"
+                    on_event({"type": "phase", "phase": f"深度思考中（已等待 {wait_txt}）"})
                 try:
                     method, params = ev_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
                 last_activity = time.monotonic()
+                last_heartbeat = last_activity
 
                 if not isinstance(params, dict):
                     params = {}
@@ -752,6 +762,18 @@ class CodexAppServerPool:
             if reasoning:
                 out["reasoning"] = reasoning
             return out
+        except TimeoutError:
+            if rpc.alive and thread_id:
+                try:
+                    intr = {"threadId": thread_id}
+                    if active_turn_id:
+                        intr["turnId"] = active_turn_id
+                    rpc.send_notification("turn/interrupt", intr)
+                except Exception:
+                    pass
+            if session_key:
+                self.invalidate_session(session_key)
+            raise
         except Exception:
             if session_key:
                 self.invalidate_session(session_key)
@@ -1100,7 +1122,7 @@ class AgyAcpPool:
             if run_id is not None:
                 self._active_runs[int(run_id)] = session_id
 
-        idle_limit = max(240.0, float(timeout))
+        idle_limit = max(300.0, float(timeout))
         max_total = max(1800.0, idle_limit * 5.0)
         try:
             resp = rpc.send_request(
@@ -1547,7 +1569,7 @@ class DshAcpPool:
             if run_id is not None:
                 self._active_runs[int(run_id)] = session_id
 
-        idle_limit = max(240.0, float(timeout))
+        idle_limit = max(300.0, float(timeout))
         max_total = max(1800.0, idle_limit * 5.0)
         try:
             resp = rpc.send_request(

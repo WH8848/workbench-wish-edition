@@ -6,6 +6,7 @@ import queue
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -746,12 +747,29 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
 
+class WorkbenchHTTPServer(ThreadingHTTPServer):
+    # Windows 下 SO_REUSEADDR 允许多个进程同时监听同一端口，会导致新旧工作台双绑并抢接请求
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
 def make_server(host=None, port=None, db_path=None):
-    storage = Storage(db_path or os.environ.get("AI_WORKBENCH_DB", str(ROOT / "workbench.db")))
-    engine = TaskEngine(storage)
     bind_host = host if host is not None else os.environ.get("AI_WORKBENCH_HOST", "127.0.0.1")
     bind_port = port if port is not None else os.environ.get("AI_WORKBENCH_PORT", "8765")
-    server = ThreadingHTTPServer((bind_host, int(bind_port)), WorkbenchHandler)
+    server = WorkbenchHTTPServer((bind_host, int(bind_port)), WorkbenchHandler)
+    try:
+        storage = Storage(db_path or os.environ.get("AI_WORKBENCH_DB", str(ROOT / "workbench.db")))
+        engine = TaskEngine(storage)
+    except Exception:
+        server.server_close()
+        raise
     server.daemon_threads = True
     server.engine = engine
     return server

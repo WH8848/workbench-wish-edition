@@ -926,6 +926,48 @@ class WorkbenchTests(unittest.TestCase):
         self.assertNotIn("anti-defensive-writing", skills_after_off)
         self.assertIn("office-xlsx-gpt", skills_after_off)
 
+    def test_exclusive_port_prevents_double_bind(self):
+        port = self.server.server_address[1]
+        db2 = Path(self.tmp.name) / "db2.sqlite3"
+        with self.assertRaises(OSError):
+            dup = make_server("127.0.0.1", port, str(db2))
+            dup.engine.shutdown()
+            dup.server_close()
+
+    def test_codex_timeout_sends_turn_interrupt(self):
+        from cli_sessions import CodexAppServerPool
+
+        pool = CodexAppServerPool()
+        sent = []
+
+        class FakeRpc:
+            alive = True
+
+            def send_request(self, method, params=None, timeout=20.0):
+                if method == "thread/start":
+                    return {"thread": {"id": "th-timeout"}}
+                if method == "turn/start":
+                    return {"turn": {"id": "turn-99"}}
+                return {}
+
+            def send_notification(self, method, params=None):
+                sent.append((method, params))
+
+        fake_rpc = FakeRpc()
+        pool._ensure_started = lambda binary: fake_rpc
+        # 将 monotonic 前推模拟静默超时（high 档位为 480 秒）
+        clock = iter([1000.0, 1000.0, 1485.0, 1485.0])
+        with patch("cli_sessions.time.monotonic", side_effect=lambda: next(clock, 1485.0)):
+            with self.assertRaises(TimeoutError) as ctx:
+                pool.complete_turn(
+                    "codex",
+                    messages=[{"role": "user", "content": "hi"}],
+                    effort="high",
+                    ephemeral=True,
+                )
+        self.assertIn("480", str(ctx.exception))
+        self.assertIn(("turn/interrupt", {"threadId": "th-timeout", "turnId": "turn-99"}), sent)
+
 
 if __name__ == "__main__":
     unittest.main()
