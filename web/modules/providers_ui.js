@@ -2,7 +2,7 @@ import { closeStatsPopover, loadDetail } from "./chat.js";
 import { applySidePanelState, refreshSidePanelTab } from "./sidepanel.js";
 import { $, PERM_MODES, STAGE_ROLES, STORAGE_LAYOUT, STORAGE_PERM_MODE, STORAGE_SELECTED_MODEL, STORAGE_STAGE_MODELS, effortLabelFor, state } from "./state.js";
 import { api, escapeHtml, formatTime, showToast } from "./utils.js";
-import { applyLayout } from "./window_chrome.js";
+import { DEFAULT_LAYOUT, applyLayout } from "./window_chrome.js";
 
 // ---- 模型与订阅状态 ----
 

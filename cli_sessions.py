@@ -10,7 +10,10 @@ import time
 from collections import deque
 from pathlib import Path
 
+from observability import get_logger
 from workspace_tools import is_safe_readonly_command, normalize_permission_mode
+
+_LOG = get_logger("cli_sessions")
 
 
 def _codex_sandbox_for_mode(permission_mode):
@@ -615,10 +618,13 @@ class CodexAppServerPool:
                 now = time.monotonic()
                 idle_sec = now - last_activity
                 if idle_sec > idle_limit:
+                    _LOG.warning("Codex app-server idle timeout run_id=%s thread=%s idle=%.1fs", run_id, thread_id, idle_sec)
                     raise TimeoutError(f"Codex app-server 长时间无响应（已静默 >{int(idle_limit)} 秒）")
                 if (now - started_at) > max_total:
+                    _LOG.warning("Codex app-server max total timeout run_id=%s thread=%s total=%.1fs", run_id, thread_id, now - started_at)
                     raise TimeoutError(f"Codex app-server 任务总耗时超过上限（>{int(max_total)} 秒）")
                 if not rpc.alive:
+                    _LOG.error("Codex app-server process exited unexpectedly: %s", rpc.stderr_summary())
                     raise RuntimeError("Codex app-server 进程意外退出")
                 if on_event and idle_sec >= 45.0 and (now - last_heartbeat) >= 30.0:
                     last_heartbeat = now

@@ -12,9 +12,14 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+from observability import get_log_dir, get_logger
+
+_LOG = get_logger("http")
 
 from checkpoints import (
     capture_checkpoint,
@@ -192,14 +197,62 @@ def _pick_folder_dialog(initial_dir=""):
 class WorkbenchHandler(BaseHTTPRequestHandler):
     server_version = "AIWorkbench/2.2"
 
-    def _send(self, status, payload, content_type="application/json; charset=utf-8"):
+    def _send(self, status, payload, content_type="application/json; charset=utf-8", extra_headers=None):
         body = payload if isinstance(payload, bytes) else _json_bytes(payload)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _is_local_host_header(self, host_val):
+        raw = str(host_val or "").strip().lower()
+        if not raw:
+            return True
+        if raw.startswith("["):
+            host_only = raw.split("]", 1)[0] + "]"
+        else:
+            host_only = raw.split(":", 1)[0]
+        return host_only in ("127.0.0.1", "localhost", "[::1]")
+
+    def _check_security(self, *, require_token=False):
+        if not self._is_local_host_header(self.headers.get("Host")):
+            _LOG.warning("Rejected non-local Host header: %s %s", self.headers.get("Host"), self.path)
+            self._send(403, {"error": "禁止非本机 Host 访问"})
+            return False
+
+        origin = str(self.headers.get("Origin") or "").strip()
+        if origin:
+            parsed_orig = urlparse(origin)
+            orig_host = (parsed_orig.hostname or "").lower()
+            expected_port = self.server.server_address[1]
+            if orig_host not in ("127.0.0.1", "localhost", "::1") or (parsed_orig.port and parsed_orig.port != expected_port):
+                _LOG.warning("Rejected cross-origin request: origin=%s path=%s", origin, self.path)
+                self._send(403, {"error": "禁止跨源请求本地工作台 API"})
+                return False
+
+        if require_token:
+            expected = getattr(self.server, "auth_token", "")
+            if expected:
+                supplied = str(self.headers.get("X-Workbench-Token") or "").strip()
+                if not supplied:
+                    raw_cookie = self.headers.get("Cookie") or ""
+                    if raw_cookie:
+                        try:
+                            c = SimpleCookie()
+                            c.load(raw_cookie)
+                            if "wb_session" in c:
+                                supplied = c["wb_session"].value
+                        except Exception:
+                            supplied = ""
+                if not supplied or not secrets.compare_digest(supplied, expected):
+                    _LOG.warning("Rejected unauthorized write request: %s %s", self.command, self.path)
+                    self._send(403, {"error": "缺少或无效的本地会话令牌，请刷新工作台页面后重试"})
+                    return False
+        return True
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -213,6 +266,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         return self.server.engine
 
     def do_GET(self):
+        if not self._check_security(require_token=False):
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -334,9 +389,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except TypeError:
             return self._send(400, {"error": "invalid request"})
         except Exception as exc:
+            _LOG.exception("Unhandled GET error on %s", self.path)
             return self._send(500, {"error": str(exc)})
 
     def do_POST(self):
+        if not self._check_security(require_token=True):
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         try:
@@ -593,8 +651,31 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 rid = int(data.get("run_id") or 0)
                 ref = str(data.get("ref") or "").strip()
                 res = restore_checkpoint(ws, rid, ref)
+                if rid > 0 and self.engine.storage.get_run(rid):
+                    # 同步失效持久 CLI 线程，防止模型继续持有回滚前的旧文件记忆
+                    self.engine.invalidate_cli_sessions(rid, ws)
+                    short_ref = ref.rsplit("/", 1)[-1]
+                    notice_txt = (
+                        f"工作区文件已回滚至隐藏检查点 `{short_ref}`"
+                        f"（恢复 {res.get('restored_files', 0)} 个文件、清理 {res.get('removed_files', 0)} 个新增文件，并已自动保存回滚前备份）。"
+                        "模型上下文已同步刷新，后续操作将基于当前磁盘状态继续。"
+                    )
+                    self.engine.storage.add_message(
+                        rid,
+                        "system",
+                        "系统提示",
+                        notice_txt,
+                        message_type="notice",
+                        meta={"checkpoint_restored": ref},
+                    )
+                    self.engine._emit_run_updated(rid, "checkpoint_restore")
                 self.engine.events.publish("workspace_changed", {"run_id": rid, "restored": ref})
                 return self._send(200, res)
+            if path == "/api/system/open-logs":
+                log_dir = get_log_dir()
+                if hasattr(os, "startfile"):
+                    os.startfile(str(log_dir))
+                return self._send(200, {"ok": True, "path": str(log_dir)})
             if path == "/api/workspace/memory":
                 ws = str(data.get("dir") or "").strip() or str(ROOT)
                 content = data.get("content") if "content" in data else None
@@ -634,9 +715,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except KeyError:
             return self._send(404, {"error": "未找到目标记录"})
         except Exception as exc:
+            _LOG.exception("Unhandled GET error on %s", self.path)
             return self._send(500, {"error": str(exc)})
 
     def do_DELETE(self):
+        if not self._check_security(require_token=True):
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         try:
@@ -670,6 +754,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return self._send(400, {"error": "invalid request"})
         except Exception as exc:
+            _LOG.exception("Unhandled GET error on %s", self.path)
             return self._send(500, {"error": str(exc)})
 
     def _handle_sse_events(self):
@@ -829,6 +914,15 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             content_type = "text/css; charset=utf-8"
         elif ext in (".html", ".htm"):
             content_type = "text/html; charset=utf-8"
+            raw_html = candidate.read_text(encoding="utf-8")
+            token = getattr(self.server, "auth_token", "")
+            extra_headers = []
+            if token and candidate.name == "index.html":
+                meta_tag = f'<meta name="workbench-token" content="{token}">\n'
+                if "</head>" in raw_html:
+                    raw_html = raw_html.replace("</head>", f"  {meta_tag}</head>", 1)
+                extra_headers.append(("Set-Cookie", f"wb_session={token}; Path=/; SameSite=Strict; HttpOnly"))
+            return self._send(200, raw_html.encode("utf-8"), content_type, extra_headers=extra_headers)
         elif ext == ".svg":
             content_type = "image/svg+xml"
         else:
@@ -845,6 +939,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 class WorkbenchHTTPServer(ThreadingHTTPServer):
     # Windows 下 SO_REUSEADDR 允许多个进程同时监听同一端口，会导致新旧工作台双绑并抢接请求
     allow_reuse_address = os.name != "nt"
+
+    def __init__(self, server_address, RequestHandlerClass):
+        self.auth_token = secrets.token_urlsafe(32)
+        super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):

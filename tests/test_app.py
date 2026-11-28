@@ -33,9 +33,12 @@ class WorkbenchTests(unittest.TestCase):
         self.server.engine.shutdown()
         self.tmp.cleanup()
 
-    def call(self, method, path, payload=None):
+    def call(self, method, path, payload=None, headers=None):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        req = Request(self.base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+        req_headers = {"Content-Type": "application/json", "X-Workbench-Token": self.server.auth_token}
+        if headers:
+            req_headers.update(headers)
+        req = Request(self.base + path, data=data, method=method, headers=req_headers)
         with urlopen(req) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
 
@@ -1061,6 +1064,157 @@ class WorkbenchTests(unittest.TestCase):
         self.assertFalse(wt2_path.exists())
         self.assertFalse((repo / "discard.txt").exists())
         self.assertIsNone(rm_res["run"]["worktree"])
+
+    def test_phase4_security_origin_host_and_session_token(self):
+        # 1. GET / 自动注入 meta token 与 HttpOnly SameSite=Strict Cookie
+        with urlopen(self.base + "/") as resp:
+            html = resp.read().decode("utf-8")
+            cookie_hdr = resp.headers.get("Set-Cookie") or ""
+        self.assertIn(f'name="workbench-token" content="{self.server.auth_token}"', html)
+        self.assertIn("wb_session=", cookie_hdr)
+        self.assertIn("SameSite=Strict", cookie_hdr)
+
+        # 2. 无 Token 的 POST /api/runs 必须返回 403
+        req_no_tok = Request(
+            self.base + "/api/runs",
+            data=json.dumps({"title": "未授权", "goal": "测试", "mode": "direct"}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(HTTPError) as ctx1:
+            urlopen(req_no_tok)
+        self.assertEqual(ctx1.exception.code, 403)
+
+        # 3. 跨源 Origin 即使带了 Token 也必须返回 403
+        with self.assertRaises(HTTPError) as ctx2:
+            self.call(
+                "POST",
+                "/api/runs",
+                {"title": "跨源", "goal": "测试", "mode": "direct"},
+                headers={"Origin": "https://evil.example.com"},
+            )
+        self.assertEqual(ctx2.exception.code, 403)
+
+        # 4. 非本机 Host 头（防 DNS Rebinding）返回 403
+        req_bad_host = Request(
+            self.base + "/api/health",
+            method="GET",
+            headers={"Host": "attacker.local:18765"},
+        )
+        with self.assertRaises(HTTPError) as ctx3:
+            urlopen(req_bad_host)
+        self.assertEqual(ctx3.exception.code, 403)
+
+        # 5. 凭借 wb_session Cookie 也可正常通过鉴权
+        req_cookie = Request(
+            self.base + "/api/runs",
+            data=json.dumps({"title": "Cookie 鉴权", "goal": "测试", "mode": "direct"}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Cookie": f"wb_session={self.server.auth_token}"},
+        )
+        with urlopen(req_cookie) as r_ok:
+            self.assertEqual(r_ok.status, 201)
+
+    def test_phase4_dpapi_secret_encryption_and_migration(self):
+        import sqlite3
+        from storage import DPAPI_PREFIX, Storage
+
+        secret = "sk-live-secret-9988776655"
+        _, saved = self.call("POST", "/api/providers", {
+            "name": "加密测试 API",
+            "kind": "http",
+            "preset": "openai",
+            "base_url": "https://api.example.com/v1",
+            "default_model": "gpt-4o-mini",
+            "api_key": secret,
+        })
+        pid = saved["provider"]["id"]
+        # 1. API 响应脱敏，内存中 include_secrets=True 准确解密还原
+        self.assertNotIn("api_key", saved["provider"])
+        full = self.server.engine.storage.get_provider(pid, include_secrets=True)
+        self.assertEqual(full["api_key"], secret)
+
+        # 2. Windows 平台数据库原始存储列必须是 DPAPI 密文而非明文
+        raw_val = self.server.engine.storage.conn.execute(
+            "SELECT api_key FROM providers WHERE id=?", (pid,)
+        ).fetchone()[0]
+        if os.name == "nt":
+            self.assertTrue(raw_val.startswith(DPAPI_PREFIX))
+            self.assertNotIn(secret, raw_val)
+
+            # 3. 模拟旧版明文库启动迁移：写入明文后重新实例化 Storage，自动加密升级
+            legacy_db = Path(self.tmp.name) / "legacy.db"
+            s1 = Storage(str(legacy_db))
+            s1.conn.execute(
+                "INSERT INTO providers(name,kind,preset,base_url,api_key,default_model,models_json,is_default,created_at,updated_at) "
+                "VALUES('Legacy','http','custom','https://x/v1',?,'m','[]',1,'2026-01-01','2026-01-01')",
+                (secret,),
+            )
+            s1.conn.commit()
+            s1.close()
+
+            s2 = Storage(str(legacy_db))
+            try:
+                migrated_raw = s2.conn.execute("SELECT api_key FROM providers").fetchone()[0]
+                self.assertTrue(migrated_raw.startswith(DPAPI_PREFIX))
+                self.assertEqual(s2.list_providers(include_secrets=True)[0]["api_key"], secret)
+            finally:
+                s2.close()
+
+    def test_phase4_startup_settlement_rollback_sync_and_redacted_logging(self):
+        import shutil, subprocess
+        from observability import redact_secrets
+        from storage import Storage
+
+        # 1. 日志脱敏验证
+        redacted = redact_secrets("Authorization: Bearer eyJhbGciOi1234567890 key=sk-abcdefgh12345678")
+        self.assertNotIn("eyJhbGciOi1234567890", redacted)
+        self.assertNotIn("sk-abcdefgh12345678", redacted)
+
+        # 2. 启动期残余 running + queued 任务统一收口结算
+        db_crash = Path(self.tmp.name) / "crash.db"
+        st = Storage(str(db_crash))
+        try:
+            r_run = st.create_run("运行中任务", "目标", "", "direct", [])
+            r_q = st.create_run("排队中任务", "目标", "", "direct", [])
+            st.update_run(r_run, status="running")
+            st.update_run(r_q, status="queued")
+            att_id = st.create_attempt(r_run, "direct", "assistant", 1)
+            summary = st.recover_interrupted()
+            self.assertEqual(summary["settled_runs"], 2)
+            self.assertEqual(summary["settled_attempts"], 1)
+            self.assertEqual(st.get_run(r_run)["status"], "stopped")
+            self.assertEqual(st.get_run(r_q)["status"], "stopped")
+            msgs_q = st.get_messages(r_q, 0)["messages"]
+            self.assertTrue(any(m["message_type"] == "notice" and "自动收口" in m["content"] for m in msgs_q))
+            att_row = st.conn.execute("SELECT status, error_type FROM attempts WHERE id=?", (att_id,)).fetchone()
+            self.assertEqual(att_row["status"], "failed")
+            self.assertEqual(att_row["error_type"], "interrupted")
+        finally:
+            st.close()
+
+        # 3. 检查点回滚联动失效 CLI 会话并写入系统提示消息
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin)
+        repo = Path(self.tmp.name) / "rb_sync_repo"
+        repo.mkdir()
+        env = os.environ.copy()
+        env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@local", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@local"})
+        subprocess.run([git_bin, "init"], cwd=repo, check=True, capture_output=True)
+        (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run([git_bin, "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run([git_bin, "commit", "-m", "v1"], cwd=repo, env=env, check=True, capture_output=True)
+
+        _, created = self.call("POST", "/api/runs", {"title": "回滚同步测试", "goal": "验证回滚通知", "mode": "direct", "workspace_dir": str(repo)})
+        rid = created["id"]
+        _, cap = self.call("POST", "/api/workspace/checkpoints/capture", {"dir": str(repo), "run_id": rid, "label": "v1快照"})
+        (repo / "f.txt").write_text("v2\n", encoding="utf-8")
+        with patch.object(self.server.engine, "invalidate_cli_sessions", wraps=self.server.engine.invalidate_cli_sessions) as spy_inv:
+            _, rst = self.call("POST", "/api/workspace/checkpoints/restore", {"dir": str(repo), "run_id": rid, "ref": cap["checkpoint"]["ref"]})
+            self.assertTrue(rst["ok"])
+            spy_inv.assert_called_once()
+        msgs = self.call("GET", f"/api/runs/{rid}/messages?after=0")[1]["messages"]
+        self.assertTrue(any(m["message_type"] == "notice" and "模型上下文已同步刷新" in m["content"] for m in msgs))
 
 
 if __name__ == "__main__":

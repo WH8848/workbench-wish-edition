@@ -392,6 +392,7 @@ export function buildStaticCommands() {
     { group: "快捷命令", title: "打开侧面板：工作区文件", sub: "浏览并预览项目文件", tag: "侧面板", run: () => { setSidePanelOpen(true); setSidePanelTab("files"); } },
     { group: "快捷命令", title: "打开插件、MCP 与共享技能", sub: "管理 Codex / Antigravity / DSH 扩展与跨模型共享技能", tag: "插件", run: () => openExtensionsDialog() },
     { group: "快捷命令", title: "打开模型与订阅设置", sub: "管理账号登录与 API 配置", tag: "设置", run: () => openSettingsDialog() },
+    { group: "快捷命令", title: "打开本地运行日志目录", sub: "查看 logs/workbench.log 排查异常与超时原因", tag: "诊断", run: () => api("/api/system/open-logs", { method: "POST", body: "{}" }).catch((e) => showToast(e.message)) },
     { group: "快捷命令", title: "切换权限：仅可查看", sub: "最安全只读模式，禁止修改文件", tag: "权限", run: () => setPermissionMode("read_only") },
     { group: "快捷命令", title: "切换权限：工作区内修改", sub: "允许在当前项目目录内读写与运行测试", tag: "权限", run: () => setPermissionMode("workspace_write") },
     { group: "快捷命令", title: "切换权限：完全权限", sub: "开放完整文件与命令执行权限", tag: "权限", run: () => setPermissionMode("full_access") },

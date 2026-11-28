@@ -1,9 +1,12 @@
-import { closeStatsPopover, getRunQueue, loadDetail, openStatsPopover, renderChips, renderQueuedPanel, renderSendModeToggle, saveDraft, sendAction, sendMessagePayload, submitHomePrompt, submitUserMessage, toggleSendMode } from "./modules/chat.js";
-import { bindComposerPasteAndDrop, collectMemberRows, defaultRolesForMode, loadExtensions, openCreateDialog, openExtensionsDialog, openMembersDialog, openReportDialog, openSettingsDialog, openSkillEditor, readFilesInto, renderExtensionsDialog, renderMemberRows } from "./modules/modals.js";
+import { initDraggableModals, initLazyTraceDisclosure, initResizers, initWindowChrome } from "./modules/window_chrome.js";
+import { initTimelineWindow } from "./modules/timeline.js";
+import { scrollFollow } from "./modules/scroll_follow.js";
+import { closeStatsPopover, connectEventStream, getRunQueue, loadDetail, openStatsPopover, renderChips, renderQueuedPanel, renderSendModeToggle, saveDraft, sendAction, sendMessagePayload, submitHomePrompt, submitUserMessage, toggleSendMode } from "./modules/chat.js";
+import { bindComposerPasteAndDrop, collectMemberRows, defaultRolesForMode, loadExtensions, loadProviderIntoForm, openCreateDialog, openExtensionsDialog, openMembersDialog, openReportDialog, openSettingsDialog, openSkillEditor, readFilesInto, renderExtensionsDialog, renderMemberRows, renderProviderList, startNewProviderForm, updateCliAuthCard } from "./modules/modals.js";
 import { closeCollabPopovers, closeModelPopover, closePermissionPopover, loadProviders, loadQuotas, openModelPopover, renderPermissionTriggers, saveAutoRoute, setPermissionMode, toggleCollabPopover, togglePermissionPopover, updateModelTriggerLabels } from "./modules/providers_ui.js";
-import { closeProjectMenu, getActiveProject, handleProjectMenuAction, loadFilesList, loadProjects, loadRuns, openFilesDialog, openProjectDialog, openQuickInput, renderProjectTree, selectRun, showHomeView, syncHomeProjectLabel, updateHomeProjectSelect } from "./modules/sidebar.js";
-import { setSidePanelFullscreen } from "./modules/sidepanel.js";
-import { $, STORAGE_DRAFT_PREFIX, state } from "./modules/state.js";
+import { closeProjectMenu, getActiveProject, handleProjectMenuAction, initRunContextMenu, loadFilesList, loadProjects, loadRuns, openFilesDialog, openProjectDialog, openQuickInput, renderProjectTree, selectRun, showHomeView, syncHomeProjectLabel, updateHomeProjectSelect } from "./modules/sidebar.js";
+import { initCmdPalette, initSidePanel, setSidePanelFullscreen } from "./modules/sidepanel.js";
+import { $, STORAGE_DRAFT_PREFIX, STORAGE_LAST_RUN, state } from "./modules/state.js";
 import { api, copyText, showToast } from "./modules/utils.js";
 
 // ---- 事件绑定 ----

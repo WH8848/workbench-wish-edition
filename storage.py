@@ -1,7 +1,67 @@
+import base64
+import ctypes
+from ctypes import wintypes
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
+
+DPAPI_PREFIX = "dpapi:v1:"
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def protect_secret(plaintext):
+    """Encrypt a secret at rest using Windows DPAPI (current-user scope). No-op on non-Windows."""
+    raw = str(plaintext or "").strip()
+    if not raw or raw.startswith(DPAPI_PREFIX):
+        return raw
+    if os.name != "nt":
+        return raw
+    try:
+        data = raw.encode("utf-8")
+        buf = ctypes.create_string_buffer(data, len(data))
+        in_blob = _DATA_BLOB(len(data), buf)
+        out_blob = _DATA_BLOB()
+        # CRYPTPROTECT_UI_FORBIDDEN = 0x1
+        if ctypes.windll.crypt32.CryptProtectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x1, ctypes.byref(out_blob)
+        ):
+            try:
+                enc = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                return DPAPI_PREFIX + base64.b64encode(enc).decode("ascii")
+            finally:
+                ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        pass
+    return raw
+
+
+def unprotect_secret(stored):
+    """Decrypt a DPAPI-protected secret (transparently returning legacy plaintext if not prefixed)."""
+    raw = str(stored or "").strip()
+    if not raw or not raw.startswith(DPAPI_PREFIX):
+        return raw
+    if os.name != "nt":
+        return ""
+    try:
+        enc = base64.b64decode(raw[len(DPAPI_PREFIX) :].encode("ascii"))
+        buf = ctypes.create_string_buffer(enc, len(enc))
+        in_blob = _DATA_BLOB(len(enc), buf)
+        out_blob = _DATA_BLOB()
+        if ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob), None, None, None, None, 0x1, ctypes.byref(out_blob)
+        ):
+            try:
+                return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+            finally:
+                ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return ""
+    return ""
 
 
 def now_iso():
@@ -169,6 +229,15 @@ class Storage:
             cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        # 透明升级存量明文 API Key 为 Windows DPAPI 密文
+        if os.name == "nt":
+            rows = self.conn.execute("SELECT id, api_key FROM providers WHERE api_key != ''").fetchall()
+            for row in rows:
+                cur_key = str(row["api_key"] or "").strip()
+                if cur_key and not cur_key.startswith(DPAPI_PREFIX):
+                    enc = protect_secret(cur_key)
+                    if enc.startswith(DPAPI_PREFIX):
+                        self.conn.execute("UPDATE providers SET api_key=? WHERE id=?", (enc, row["id"]))
 
     def _run_dict(self, row):
         if not row:
@@ -211,10 +280,12 @@ class Storage:
         d = dict(row)
         d["models"] = json.loads(d.pop("models_json") or "[]")
         d["is_default"] = bool(d.get("is_default"))
-        raw_key = d.get("api_key", "")
+        raw_key = unprotect_secret(d.get("api_key", ""))
         d["has_api_key"] = bool(raw_key)
         d["api_key_masked"] = mask_secret(raw_key)
-        if not include_secrets:
+        if include_secrets:
+            d["api_key"] = raw_key
+        else:
             d.pop("api_key", None)
         return d
 
@@ -907,7 +978,7 @@ class Storage:
                     final_key = (
                         existing["api_key"]
                         if (api_key is None or str(api_key).strip() == "")
-                        else str(api_key).strip()
+                        else protect_secret(str(api_key).strip())
                     )
                     if data.get("clear_api_key"):
                         final_key = ""
@@ -939,7 +1010,7 @@ class Storage:
                         kind,
                         preset,
                         base_url,
-                        str(api_key or "").strip(),
+                        protect_secret(str(api_key or "").strip()),
                         default_model,
                         json.dumps(models, ensure_ascii=False),
                         1 if is_default else 0,
@@ -992,15 +1063,34 @@ class Storage:
             self.conn.close()
 
     def recover_interrupted(self):
-        """Mark work that was active when the process stopped as retryable failures."""
+        """Settle any runs/attempts left running or queued when the previous process exited."""
         with self.lock:
             stamp = now_iso()
-            self.conn.execute(
+            cur_att = self.conn.execute(
                 "UPDATE attempts SET status='failed', error_type='interrupted', finished_at=? WHERE status='running'",
                 (stamp,),
             )
-            self.conn.execute(
-                "UPDATE runs SET status='failed', last_error='程序曾关闭或重启，可点击“继续/重试”从中断阶段恢复', updated_at=? WHERE status='running'",
-                (stamp,),
-            )
+            stale_runs = self.conn.execute(
+                "SELECT id, status FROM runs WHERE status IN ('running', 'queued')"
+            ).fetchall()
+            for r in stale_runs:
+                rid = r["id"]
+                self.conn.execute(
+                    "UPDATE runs SET status='stopped', last_error='程序曾关闭或重启，已自动中止未完成任务，可点击“继续”恢复', updated_at=? WHERE id=?",
+                    (stamp, rid),
+                )
+                self.conn.execute(
+                    "INSERT INTO messages(run_id, sender_type, sender_name, content, message_type, meta_json, created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (
+                        rid,
+                        "system",
+                        "系统提示",
+                        "上次应用关闭或重启时该任务尚未结束，已自动收口为「已停止」；点击右上角「继续」可从中断阶段恢复。",
+                        "notice",
+                        json.dumps({"recovered": True, "prev_status": r["status"]}, ensure_ascii=False),
+                        stamp,
+                    ),
+                )
             self.conn.commit()
+            return {"settled_runs": len(stale_runs), "settled_attempts": int(cur_att.rowcount or 0)}

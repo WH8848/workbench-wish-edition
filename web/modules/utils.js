@@ -1,9 +1,20 @@
 import { $, state } from "./state.js";
 
+function getSessionToken() {
+  return document.querySelector('meta[name="workbench-token"]')?.getAttribute("content") || "";
+}
+
 export async function api(url, options = {}) {
+  const token = getSessionToken();
+  const extraHeaders = options.headers || {};
+  const headers = {
+    "Content-Type": "application/json",
+    ...(token ? { "X-Workbench-Token": token } : {}),
+    ...extraHeaders,
+  };
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);

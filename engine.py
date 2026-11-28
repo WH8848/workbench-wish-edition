@@ -12,7 +12,10 @@ from checkpoints import capture_checkpoint, get_project_memory_prompt
 from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, shutdown_cli_sessions
 from extensions import get_enabled_rules_prompt, get_enabled_skills_prompt
 from notifier import APP_NAME, notify_windows
+from observability import get_logger
 from providers import ProviderError, get_provider_capabilities, provider_for
+
+_LOG = get_logger("engine")
 from storage import compute_compaction_threshold, estimate_tokens
 from workspace_tools import normalize_permission_mode
 
@@ -470,7 +473,13 @@ def _extract_tokens(usage):
 class TaskEngine:
     def __init__(self, storage):
         self.storage = storage
-        self.storage.recover_interrupted()
+        recovered = self.storage.recover_interrupted()
+        if recovered and (recovered.get("settled_runs") or recovered.get("settled_attempts")):
+            _LOG.warning(
+                "Startup settlement closed stale work: runs=%s attempts=%s",
+                recovered.get("settled_runs", 0),
+                recovered.get("settled_attempts", 0),
+            )
         self.work = queue.Queue()
         self.enqueued = set()
         self.queue_lock = threading.Lock()

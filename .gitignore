@@ -1,6 +1,7 @@
 workbench.db
 workbench.db-*
 uploads/
+logs/
 *.lnk
 *.zip
 *.docx
