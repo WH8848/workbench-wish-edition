@@ -262,6 +262,41 @@ def _save_text_as_dialog(content, default_name="note.txt", initial_dir=""):
     return {"saved": True, "path": str(dest)}
 
 
+def _pick_save_db_dialog(default_name="workbench-backup.db", initial_dir=""):
+    code = (
+        "import json, sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.asksaveasfilename("
+        "title='导出本地数据库热备份', "
+        "initialfile=sys.argv[1] or 'workbench-backup.db', "
+        "initialdir=sys.argv[2] or None, "
+        "defaultextension='.db', "
+        "filetypes=[('SQLite 数据库', '*.db'), ('所有文件', '*.*')]"
+        "); "
+        "print(json.dumps(p or '', ensure_ascii=True)); r.destroy()"
+    )
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(default_name or "workbench-backup.db"), str(initial_dir or "")],
+        capture_output=True,
+        env=env,
+        timeout=120,
+        creationflags=flags,
+    )
+    raw_out = _decode_process_bytes(proc.stdout).strip()
+    if not raw_out:
+        return ""
+    try:
+        chosen = json.loads(raw_out)
+    except Exception:
+        chosen = raw_out
+    chosen = str(chosen or "").strip()
+    return os.path.normpath(chosen) if chosen else ""
+
+
 def _inspect_windows_clipboard():
     """Inspect Windows clipboard for text, file drop list (CF_HDROP), or bitmap/PNG image."""
     res = {"has_text": False, "has_files": False, "has_image": False, "text": "", "files": []}
@@ -553,6 +588,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return self._send(200, {"quotas": get_quota_summary(self.engine.storage, force_refresh=refresh)})
             if path == "/api/usage":
                 return self._send(200, {"usage": self.engine.storage.usage_summary()})
+            if path == "/api/system/db/stats":
+                return self._send(200, self.engine.storage.get_db_stats())
             if path == "/api/config":
                 return self._send(200, {
                     "default_members": self.engine.default_members(),
@@ -868,6 +905,23 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 if hasattr(os, "startfile"):
                     os.startfile(str(log_dir))
                 return self._send(200, {"ok": True, "path": str(log_dir)})
+            if path == "/api/system/db/maintain":
+                res = self.engine.storage.maintain_db(vacuum=bool(data.get("vacuum", True)))
+                _LOG.info("SQLite maintenance completed: integrity=%s reclaimed=%s", res.get("integrity"), res.get("reclaimed_bytes"))
+                return self._send(200, res)
+            if path == "/api/system/db/backup":
+                redact = bool(data.get("redact_secrets", False))
+                dest_path = str(data.get("dest_path") or "").strip()
+                if not dest_path and bool(data.get("choose_dialog", False)):
+                    ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    def_name = f"workbench-backup-{ts_tag}{'-clean.db' if redact else '.db'}"
+                    chosen = _pick_save_db_dialog(default_name=def_name, initial_dir=str(ROOT / "backups"))
+                    if not chosen:
+                        return self._send(200, {"ok": False, "cancelled": True, "path": ""})
+                    dest_path = chosen
+                res = self.engine.storage.backup_db(dest_path=dest_path or None, redact_secrets=redact)
+                _LOG.info("SQLite hot backup exported to %s (%s bytes, redacted=%s)", res.get("path"), res.get("size_bytes"), redact)
+                return self._send(200, res)
             if path == "/api/workspace/git/draft-commit":
                 ws = str(data.get("dir") or "").strip() or str(ROOT)
                 return self._send(200, draft_commit_message(ws))

@@ -77,6 +77,7 @@ export function positionTimelinePopoverParallel(anchorEl) {
   const pop = $("#timeline-popover");
   const stage = $(".messages-stage");
   if (!pop || !stage || !anchorEl) return;
+  if (pop.dataset.userDragged === "1") return;
   const stageRect = stage.getBoundingClientRect();
   const aRect = anchorEl.getBoundingClientRect();
   const popH = pop.offsetHeight || 140;
@@ -239,10 +240,10 @@ export function initTimelineWindow() {
   if (!rail || !pop) return;
 
   const scheduleClose = () => {
-    if (state.timelinePinned || state.timelineResizing) return;
+    if (state.timelinePinned || state.timelineResizing || state.timelineDragging) return;
     clearTimeout(state.timelineHideTimer);
     state.timelineHideTimer = setTimeout(() => {
-      if (!state.timelinePinned && !state.timelineResizing) {
+      if (!state.timelinePinned && !state.timelineResizing && !state.timelineDragging) {
         pop.hidden = true;
         document.querySelectorAll("#timeline-rail .tl-dot.is-hovered").forEach((d) => d.classList.remove("is-hovered"));
       }

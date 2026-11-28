@@ -347,6 +347,12 @@ class _JsonRpcProcess:
                     proc.kill()
                 except Exception:
                     pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         self._fail_all_pending("连接已关闭")
 
 

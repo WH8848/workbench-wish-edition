@@ -1,0 +1,183 @@
+{
+  "codex": {
+    "initialize": {
+      "serverInfo": { "name": "codex-app-server", "version": "0.118.0" }
+    },
+    "rate_limits": {
+      "planType": "pro",
+      "primary": { "usedPercent": 24.5, "windowDurationMins": 300, "resetsAt": 1796000000 },
+      "secondary": { "usedPercent": 12.0, "windowDurationMins": 10080, "resetsAt": 1796500000 }
+    },
+    "turns": [
+      {
+        "turn_id": "turn_codex_1",
+        "notifications": [
+          { "method": "item/reasoning/summaryTextDelta", "params": { "delta": "先检查仓库文件结构。" } },
+          { "method": "item/started", "params": { "item": { "id": "cmd_1", "type": "commandExecution", "command": "git status --short" } } },
+          { "method": "item/completed", "params": { "item": { "id": "cmd_1", "type": "commandExecution", "command": "git status --short", "aggregatedOutput": "M app.py" } } },
+          { "method": "item/agentMessage/delta", "params": { "delta": "Codex 回放：" } },
+          { "method": "item/agentMessage/delta", "params": { "delta": "首轮分析完成。" } },
+          {
+            "method": "thread/tokenUsage/updated",
+            "params": {
+              "tokenUsage": {
+                "last": {
+                  "inputTokens": 1200,
+                  "cachedInputTokens": 800,
+                  "outputTokens": 180,
+                  "reasoningOutputTokens": 45,
+                  "totalTokens": 1380
+                }
+              }
+            }
+          },
+          { "method": "turn/completed", "params": { "turn": { "id": "turn_codex_1", "status": "completed" } } }
+        ]
+      },
+      {
+        "turn_id": "turn_codex_2",
+        "notifications": [
+          { "method": "item/agentMessage/delta", "params": { "delta": "Codex 复用线程二轮完成。" } },
+          { "method": "turn/completed", "params": { "turn": { "id": "turn_codex_2", "status": "completed" } } }
+        ]
+      }
+    ]
+  },
+  "agy": {
+    "initialize": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "_meta": {
+          "antigravity": {
+            "systemPrompt": { "append": true }
+          }
+        }
+      }
+    },
+    "session_new": {
+      "sessionId": "agy_sess_1",
+      "models": { "currentModelId": "gemini-3.8-flash-high" }
+    },
+    "turns": [
+      {
+        "updates": [
+          { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "先读取配置，再尝试写入验证权限边界。" } },
+          { "sessionUpdate": "tool_call", "toolCallId": "agy_tc_read", "kind": "read", "title": "read_file", "rawInput": { "file_path": "app.py" }, "status": "running" }
+        ],
+        "permission_requests": [
+          {
+            "toolCall": { "toolCallId": "agy_tc_read", "kind": "read", "title": "read_file", "rawInput": { "file_path": "app.py" } },
+            "options": [
+              { "optionId": "allow_once_id", "kind": "allow_once" },
+              { "optionId": "reject_once_id", "kind": "reject_once" }
+            ]
+          },
+          {
+            "toolCall": { "toolCallId": "agy_tc_write", "kind": "write", "title": "write_file", "rawInput": { "file_path": "hack.py" } },
+            "options": [
+              { "optionId": "allow_once_id", "kind": "allow_once" },
+              { "optionId": "reject_once_id", "kind": "reject_once" }
+            ]
+          }
+        ],
+        "after_updates": [
+          { "sessionUpdate": "tool_call_update", "toolCallId": "agy_tc_read", "kind": "read", "title": "read_file", "status": "completed", "rawOutput": "def make_server(): ..." },
+          { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Antigravity ACP 首轮回放完成。" } }
+        ],
+        "usage": { "inputTokens": 500, "outputTokens": 90, "totalTokens": 590 }
+      },
+      {
+        "updates": [
+          { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Antigravity ACP 二轮复用完成。" } }
+        ],
+        "permission_requests": [],
+        "after_updates": [],
+        "usage": { "inputTokens": 120, "outputTokens": 40, "totalTokens": 160 }
+      }
+    ]
+  },
+  "dsh": {
+    "initialize": {
+      "protocolVersion": 1,
+      "agentInfo": { "name": "deepseek-harness", "version": "0.9.0" }
+    },
+    "session_new": {
+      "sessionId": "dsh_sess_1",
+      "configOptions": [
+        {
+          "id": "mode",
+          "category": "mode",
+          "currentValue": "workspace-write",
+          "options": [
+            { "value": "read-only" },
+            { "value": "workspace-write" },
+            { "value": "danger-full-access" }
+          ]
+        },
+        {
+          "id": "model",
+          "currentValue": "{\"provider\":\"deepseek-official\",\"model\":\"deepseek-flash\"}",
+          "options": [
+            {
+              "group": "deepseek-official",
+              "options": [
+                { "value": "{\"provider\":\"deepseek-official\",\"model\":\"deepseek-v4-pro\"}", "name": "deepseek-v4-pro" }
+              ]
+            },
+            {
+              "group": "deepseek-account",
+              "options": [
+                { "value": "{\"provider\":\"deepseek-account\",\"model\":\"deepseek-v4-pro\"}", "name": "deepseek-v4-pro" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "turns": [
+      {
+        "updates": [
+          { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "核对 DSH kind=other 权限还原。" } },
+          { "sessionUpdate": "tool_call", "toolCallId": "dsh_tc_read", "kind": "other", "title": "read", "rawInput": { "file_path": "storage.py" }, "status": "running" },
+          { "sessionUpdate": "tool_call", "toolCallId": "dsh_tc_edit", "kind": "other", "title": "edit", "rawInput": { "file_path": "storage.py" }, "status": "running" }
+        ],
+        "permission_requests": [
+          {
+            "toolCall": { "toolCallId": "dsh_tc_read", "kind": "other" },
+            "options": [
+              { "optionId": "allow_once", "kind": "allow_once" },
+              { "optionId": "reject_once", "kind": "reject_once" }
+            ]
+          },
+          {
+            "toolCall": { "toolCallId": "dsh_tc_edit", "kind": "other" },
+            "options": [
+              { "optionId": "allow_once", "kind": "allow_once" },
+              { "optionId": "reject_once", "kind": "reject_once" }
+            ]
+          }
+        ],
+        "after_updates": [
+          { "sessionUpdate": "tool_call_update", "toolCallId": "dsh_tc_read", "kind": "other", "title": "read", "status": "completed", "rawOutput": "class Storage:" },
+          { "sessionUpdate": "usage_update", "used": 777 },
+          { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "DSH ACP 回放验证成功。" } }
+        ]
+      }
+    ]
+  },
+  "generic_acp": {
+    "initialize": { "protocolVersion": 1 },
+    "session_new": { "sessionId": "gen_sess_1" },
+    "turns": [
+      {
+        "updates": [
+          { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "通用 ACP 思考片段" } },
+          { "sessionUpdate": "tool_call", "toolCallId": "gen_tc_1", "kind": "read", "title": "grep", "status": "running" },
+          { "sessionUpdate": "tool_call_update", "toolCallId": "gen_tc_1", "kind": "read", "title": "grep", "status": "completed", "content": [{ "text": "matched 3 lines" }] },
+          { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Generic ACP 回放成功。" } }
+        ],
+        "usage": { "inputTokens": 210, "outputTokens": 55, "totalTokens": 265 }
+      }
+    ]
+  }
+}

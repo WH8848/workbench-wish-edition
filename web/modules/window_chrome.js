@@ -359,6 +359,273 @@ export function initDraggableModals() {
   });
 }
 
+// ---- 全站悬浮窗口 / 悬浮卡片 / 右键菜单 / 命令面板 / 灯箱图片自由拖动 ----
+
+export function makeFloatingDraggable(el, options = {}) {
+  if (!el || el._floatingDragBound) return;
+  el._floatingDragBound = true;
+
+  const {
+    handleSelector = null,
+    ignoreSelector = "input, textarea, select, option, [data-tl-resize], [data-win-resize]",
+    allowOnButtons = false,
+    threshold = 4,
+    mode = "fixed", // "fixed" | "parent" | "translate"
+    parentEl = null,
+    resetOnDblClickSelector = null,
+    onDragStart = null,
+    onDragMove = null,
+    onDragEnd = null,
+    onReset = null,
+  } = options;
+
+  let tx = 0;
+  let ty = 0;
+
+  // 拖动结束后短暂在捕获阶段拦截紧随其后的那一次 click，防止误触菜单项或触发外部点击关闭
+  const swallowNextClick = () => {
+    const handler = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    window.addEventListener("click", handler, true);
+    setTimeout(() => window.removeEventListener("click", handler, true), 120);
+  };
+
+  el.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    if (handleSelector && !e.target.closest(handleSelector)) return;
+    const effIgnore = allowOnButtons
+      ? ignoreSelector
+      : `${ignoreSelector}, button, a, summary`;
+    if (effIgnore && e.target.closest(effIgnore)) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+    let startLeft = 0;
+    let startTop = 0;
+    let elW = 0;
+    let elH = 0;
+    let parentRect = null;
+    let origTx = tx;
+    let origTy = ty;
+
+    const startDragNow = () => {
+      dragging = true;
+      el.classList.add("is-dragging-floating");
+      document.body.classList.add("is-dragging-modal");
+
+      const rect = el.getBoundingClientRect();
+      elW = rect.width || el.offsetWidth || 160;
+      elH = rect.height || el.offsetHeight || 80;
+
+      if (mode === "translate") {
+        const curT = el.style.transform || "";
+        const m = curT.match(/translate\(\s*([-\d.]+)px\s*,\s*([-\d.]+)px\s*\)/);
+        tx = m ? parseFloat(m[1]) : 0;
+        ty = m ? parseFloat(m[2]) : 0;
+        origTx = tx;
+        origTy = ty;
+      } else if (mode === "parent") {
+        const host = parentEl || el.offsetParent || el.parentElement;
+        parentRect = host ? host.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+        startLeft = rect.left - parentRect.left;
+        startTop = rect.top - parentRect.top;
+        el.style.left = `${Math.round(startLeft)}px`;
+        el.style.top = `${Math.round(startTop)}px`;
+        el.style.right = "auto";
+        el.style.bottom = "auto";
+      } else {
+        startLeft = rect.left;
+        startTop = rect.top;
+        el.style.position = "fixed";
+        el.style.margin = "0";
+        el.style.left = `${Math.round(startLeft)}px`;
+        el.style.top = `${Math.round(startTop)}px`;
+        el.style.right = "auto";
+        el.style.bottom = "auto";
+      }
+      if (typeof onDragStart === "function") onDragStart(el, rect);
+    };
+
+    const onMove = (ev) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragging) {
+        if (Math.hypot(dx, dy) < threshold) return;
+        startDragNow();
+      }
+      ev.preventDefault();
+
+      if (mode === "translate") {
+        tx = Math.round(origTx + dx);
+        ty = Math.round(origTy + dy);
+        el.style.transform = `translate(${tx}px, ${ty}px)`;
+        if (typeof onDragMove === "function") onDragMove(el, dx, dy);
+        return;
+      }
+
+      if (mode === "parent" && parentRect) {
+        const maxL = Math.max(8, parentRect.width - Math.min(elW, 80) - 8);
+        const maxT = Math.max(8, parentRect.height - Math.min(elH, 60) - 8);
+        const minL = Math.min(8, -(elW - 80));
+        const nextL = Math.round(Math.max(minL, Math.min(maxL, startLeft + dx)));
+        const nextT = Math.round(Math.max(8, Math.min(maxT, startTop + dy)));
+        el.style.left = `${nextL}px`;
+        el.style.top = `${nextT}px`;
+        if (typeof onDragMove === "function") onDragMove(el, nextL - startLeft, nextT - startTop);
+        return;
+      }
+
+      const maxL = Math.max(8, window.innerWidth - Math.min(elW, 80) - 8);
+      const maxT = Math.max(8, window.innerHeight - Math.min(elH, 48) - 8);
+      const minL = Math.min(8, -(elW - 80));
+      const nextL = Math.round(Math.max(minL, Math.min(maxL, startLeft + dx)));
+      const nextT = Math.round(Math.max(8, Math.min(maxT, startTop + dy)));
+      el.style.left = `${nextL}px`;
+      el.style.top = `${nextT}px`;
+      if (typeof onDragMove === "function") onDragMove(el, nextL - startLeft, nextT - startTop);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (dragging) {
+        el.classList.remove("is-dragging-floating");
+        document.body.classList.remove("is-dragging-modal");
+        el.dataset.userDragged = "1";
+        swallowNextClick();
+        if (typeof onDragEnd === "function") onDragEnd(el);
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+
+  if (resetOnDblClickSelector) {
+    el.addEventListener("dblclick", (e) => {
+      if (!e.target.closest(resetOnDblClickSelector)) return;
+      if (e.target.closest("input, textarea, select, button, a")) return;
+      delete el.dataset.userDragged;
+      if (mode === "translate") {
+        tx = 0;
+        ty = 0;
+        el.style.transform = "";
+      } else {
+        el.style.position = "";
+        el.style.margin = "";
+        el.style.left = "";
+        el.style.top = "";
+        el.style.right = "";
+        el.style.bottom = "";
+      }
+      if (typeof onReset === "function") onReset(el);
+      showToast("悬浮窗已恢复默认位置", 1200);
+    });
+  }
+}
+
+export function initDraggableFloatings() {
+  // 1. Ctrl+K 全局快捷命令面板（按住头部非输入区或底部提示栏拖动，双击恢复居中）
+  const cmdPalette = $("#cmd-palette");
+  if (cmdPalette) {
+    makeFloatingDraggable(cmdPalette, {
+      handleSelector: ".cmd-palette-head, .cmd-palette-foot",
+      resetOnDblClickSelector: ".cmd-palette-head, .cmd-palette-foot",
+      threshold: 3,
+    });
+  }
+
+  // 2. 模型选择悬浮菜单 & 思考强度二级菜单（拖动主菜单时联动二级菜单）
+  const modelPop = $("#model-popover");
+  const effortPop = $("#effort-submenu");
+  if (modelPop) {
+    let effortStart = null;
+    makeFloatingDraggable(modelPop, {
+      allowOnButtons: true,
+      threshold: 5,
+      onDragStart: () => {
+        if (effortPop && !effortPop.hidden) {
+          const r = effortPop.getBoundingClientRect();
+          effortStart = { left: r.left, top: r.top };
+        } else {
+          effortStart = null;
+        }
+      },
+      onDragMove: (_el, dx, dy) => {
+        if (effortPop && !effortPop.hidden && effortStart) {
+          const ew = effortPop.offsetWidth || 176;
+          const eh = effortPop.offsetHeight || 120;
+          const nl = Math.round(Math.max(8, Math.min(window.innerWidth - ew - 8, effortStart.left + dx)));
+          const nt = Math.round(Math.max(8, Math.min(window.innerHeight - eh - 8, effortStart.top + dy)));
+          effortPop.style.left = `${nl}px`;
+          effortPop.style.top = `${nt}px`;
+        }
+      },
+      onDragEnd: () => { effortStart = null; },
+    });
+  }
+  if (effortPop) {
+    makeFloatingDraggable(effortPop, { allowOnButtons: true, threshold: 5 });
+  }
+
+  // 3. 四阶段分工悬浮配置面板
+  const collabPop = $("#collab-stages-popover");
+  if (collabPop) {
+    makeFloatingDraggable(collabPop, { allowOnButtons: true, threshold: 5 });
+  }
+
+  // 4. 底部会话统计 / Token 用量 / 上下文悬浮详情卡
+  const statsPop = $("#stats-popover");
+  if (statsPop) {
+    makeFloatingDraggable(statsPop, { allowOnButtons: true, threshold: 4 });
+  }
+
+  // 5. 权限模式悬浮选择菜单
+  const permPop = $("#permission-popover");
+  if (permPop) {
+    makeFloatingDraggable(permPop, { allowOnButtons: true, threshold: 5 });
+  }
+
+  // 6. 右键上下文菜单（项目菜单、会话菜单及二级菜单）
+  ["#project-menu", "#run-menu", "#run-submenu"].forEach((sel) => {
+    const el = $(sel);
+    if (el) makeFloatingDraggable(el, { allowOnButtons: true, threshold: 5 });
+  });
+
+  // 7. 对话总览 / 单轮预览悬浮视窗（拖动时防止自动收起，双击标题栏恢复贴边）
+  const tlPop = $("#timeline-popover");
+  if (tlPop) {
+    makeFloatingDraggable(tlPop, {
+      mode: "parent",
+      parentEl: $(".messages-stage"),
+      handleSelector: ".tl-head, .tl-single-view",
+      resetOnDblClickSelector: ".tl-head",
+      threshold: 4,
+      onDragStart: () => {
+        state.timelineDragging = true;
+        clearTimeout(state.timelineHideTimer);
+      },
+      onDragEnd: () => {
+        state.timelineDragging = false;
+      },
+    });
+  }
+
+  // 8. 大图灯箱图片自由拖拽平移（双击还原居中）
+  const lbPic = $("#img-lightbox-pic");
+  if (lbPic) {
+    makeFloatingDraggable(lbPic, {
+      mode: "translate",
+      allowOnButtons: true,
+      threshold: 4,
+      resetOnDblClickSelector: "#img-lightbox-pic",
+    });
+  }
+}
+
 export function initLazyTraceDisclosure() {
   const box = $("#messages");
   if (!box || box._lazyTraceBound) return;
@@ -428,6 +695,7 @@ export function initInputContextMenu() {
     </button>
   `;
   document.body.appendChild(menu);
+  makeFloatingDraggable(menu, { allowOnButtons: true, threshold: 5 });
 
   let activeTarget = null;
   let savedSel = { start: 0, end: 0 };

@@ -202,6 +202,19 @@ class Storage:
             """)
             self._migrate()
             self.conn.commit()
+            self._maybe_auto_optimize()
+
+    def _maybe_auto_optimize(self):
+        """Lightweight periodic maintenance on startup (runs at most once every 7 days)."""
+        try:
+            last_raw = self.get_config("last_db_maintenance_ts", 0)
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            if now_ts - int(last_raw or 0) >= 7 * 86400:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                self.conn.execute("PRAGMA optimize")
+                self.set_config("last_db_maintenance_ts", now_ts)
+        except Exception:
+            pass
 
     def _migrate(self):
         """Safely add newly introduced columns to existing databases."""
@@ -1065,6 +1078,113 @@ class Storage:
     def close(self):
         with self.lock:
             self.conn.close()
+
+    def get_db_stats(self):
+        """Return SQLite database size, WAL size, table counts, freelist, and maintenance metadata."""
+        from pathlib import Path
+
+        with self.lock:
+            db_file = Path(self.path)
+            wal_file = Path(self.path + "-wal")
+            shm_file = Path(self.path + "-shm")
+            db_bytes = db_file.stat().st_size if db_file.is_file() else 0
+            wal_bytes = wal_file.stat().st_size if wal_file.is_file() else 0
+            shm_bytes = shm_file.stat().st_size if shm_file.is_file() else 0
+            journal_mode = str(self.conn.execute("PRAGMA journal_mode").fetchone()[0] or "")
+            page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0] or 0)
+            page_count = int(self.conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+            freelist_count = int(self.conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            tables = {}
+            for tbl in ("projects", "runs", "messages", "attempts", "providers"):
+                tables[tbl] = int(self.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
+            return {
+                "path": str(db_file.resolve()) if self.path != ":memory:" else ":memory:",
+                "size_bytes": db_bytes,
+                "wal_bytes": wal_bytes,
+                "total_bytes": db_bytes + wal_bytes + shm_bytes,
+                "journal_mode": journal_mode,
+                "page_size": page_size,
+                "page_count": page_count,
+                "freelist_count": freelist_count,
+                "reclaimable_bytes": page_size * freelist_count,
+                "tables": tables,
+                "last_maintenance": self.get_config("last_db_maintenance", ""),
+                "last_backup": self.get_config("last_db_backup", ""),
+            }
+
+    def maintain_db(self, vacuum=True):
+        """Run safe WAL checkpoint, PRAGMA optimize, optional VACUUM, and quick integrity check."""
+        from pathlib import Path
+
+        with self.lock:
+            db_file = Path(self.path)
+            wal_file = Path(self.path + "-wal")
+            before_bytes = (db_file.stat().st_size if db_file.is_file() else 0) + (
+                wal_file.stat().st_size if wal_file.is_file() else 0
+            )
+            self.conn.commit()
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.execute("PRAGMA optimize")
+            if vacuum and self.path != ":memory:":
+                self.conn.execute("VACUUM")
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            check_row = self.conn.execute("PRAGMA quick_check(1)").fetchone()
+            integrity = str(check_row[0] if check_row else "unknown")
+            stamp = now_iso()
+            self.set_config("last_db_maintenance", stamp)
+            self.set_config("last_db_maintenance_ts", int(datetime.now(timezone.utc).timestamp()))
+            after_bytes = (db_file.stat().st_size if db_file.is_file() else 0) + (
+                wal_file.stat().st_size if wal_file.is_file() else 0
+            )
+            return {
+                "ok": integrity.lower() == "ok",
+                "integrity": integrity,
+                "vacuumed": bool(vacuum and self.path != ":memory:"),
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "reclaimed_bytes": max(0, before_bytes - after_bytes),
+                "maintained_at": stamp,
+            }
+
+    def backup_db(self, dest_path=None, redact_secrets=False):
+        """Create a consistent online SQLite hot backup via sqlite3 backup API."""
+        from pathlib import Path
+
+        with self.lock:
+            if not dest_path:
+                base_dir = Path(self.path).resolve().parent if self.path != ":memory:" else Path.cwd()
+                backup_dir = base_dir / "backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+                suffix = "-clean.db" if redact_secrets else ".db"
+                dest = backup_dir / f"workbench-backup-{ts_tag}{suffix}"
+            else:
+                dest = Path(os.path.normpath(str(dest_path).strip()))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            if self.path != ":memory:" and dest.resolve() == Path(self.path).resolve():
+                raise ValueError("备份目标路径不能与当前正在使用的数据库文件相同")
+
+            self.conn.commit()
+            dst_conn = sqlite3.connect(str(dest))
+            try:
+                self.conn.backup(dst_conn)
+                if redact_secrets:
+                    dst_conn.execute("UPDATE providers SET api_key=''")
+                    dst_conn.commit()
+                dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+
+            stamp = now_iso()
+            self.set_config("last_db_backup", {"path": str(dest), "at": stamp, "redacted": bool(redact_secrets)})
+            return {
+                "ok": True,
+                "path": str(dest),
+                "size_bytes": dest.stat().st_size if dest.is_file() else 0,
+                "redacted": bool(redact_secrets),
+                "backed_up_at": stamp,
+            }
 
     def recover_interrupted(self):
         """Settle any runs/attempts left running or queued when the previous process exited."""

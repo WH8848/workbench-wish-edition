@@ -5106,3 +5106,35 @@ dialog.modal[open]::backdrop {
   height: 15px;
   flex: 0 0 auto;
 }
+
+/* ---- 全站悬浮窗口自由拖动视觉反馈 ---- */
+.mp-header,
+.cp-head,
+.sp-head,
+.tl-head,
+.cmd-palette-foot {
+  cursor: grab;
+  user-select: none;
+}
+.mp-header:active,
+.cp-head:active,
+.sp-head:active,
+.tl-head:active,
+.cmd-palette-foot:active {
+  cursor: grabbing;
+}
+.is-dragging-floating {
+  cursor: grabbing !important;
+  transition: none !important;
+  user-select: none !important;
+  box-shadow: 0 0 0 1px rgba(125, 166, 255, 0.42), 0 26px 64px rgba(0, 0, 0, 0.82) !important;
+}
+.is-dragging-floating * {
+  cursor: grabbing !important;
+}
+.img-lightbox img {
+  cursor: grab;
+}
+.img-lightbox img.is-dragging-floating {
+  cursor: grabbing !important;
+}

@@ -432,6 +432,29 @@ export function buildStaticCommands() {
     { group: "快捷命令", title: "打开插件、MCP 与共享技能", sub: "管理 Codex / Antigravity / DSH 扩展与跨模型共享技能", tag: "插件", run: () => openExtensionsDialog() },
     { group: "快捷命令", title: "打开模型与订阅设置", sub: "管理账号登录与 API 配置", tag: "设置", run: () => openSettingsDialog() },
     { group: "快捷命令", title: "打开本地运行日志目录", sub: "查看 logs/workbench.log 排查异常与超时原因", tag: "诊断", run: () => api("/api/system/open-logs", { method: "POST", body: "{}" }).catch((e) => showToast(e.message)) },
+    {
+      group: "快捷命令",
+      title: "维护并压缩本地数据库 (SQLite)",
+      sub: "执行 WAL 刷盘、索引优化、空间回收与完整性自检",
+      tag: "数据库",
+      run: async () => {
+        const res = await api("/api/system/db/maintain", { method: "POST", body: JSON.stringify({ vacuum: true }) });
+        const kb = Math.round(Number(res.reclaimed_bytes || 0) / 1024);
+        showToast(`数据库维护完成（自检：${res.integrity || "ok"}，释放 ${kb} KB）`, 3200);
+      },
+    },
+    {
+      group: "快捷命令",
+      title: "导出本地数据库热备份 (.db)",
+      sub: "通过 SQLite 在线热备安全导出完整会话与配置副本",
+      tag: "备份",
+      run: async () => {
+        const res = await api("/api/system/db/backup", { method: "POST", body: JSON.stringify({ choose_dialog: true, redact_secrets: false }) });
+        if (res.cancelled) return;
+        const kb = Math.round(Number(res.size_bytes || 0) / 1024);
+        showToast(`已导出热备份（${kb} KB）：${res.path}`, 3600);
+      },
+    },
     { group: "快捷命令", title: "切换权限：仅可查看", sub: "最安全只读模式，禁止修改文件", tag: "权限", run: () => setPermissionMode("read_only") },
     { group: "快捷命令", title: "切换权限：工作区内修改", sub: "允许在当前项目目录内读写与运行测试", tag: "权限", run: () => setPermissionMode("workspace_write") },
     { group: "快捷命令", title: "切换权限：完全权限", sub: "开放完整文件与命令执行权限", tag: "权限", run: () => setPermissionMode("full_access") },
@@ -570,7 +593,17 @@ export async function queryCmdPalette(rawQuery) {
 export function openCmdPalette() {
   const ov = $("#cmd-palette-overlay");
   const inp = $("#cmd-palette-input");
+  const box = $("#cmd-palette");
   if (!ov || !inp) return;
+  if (box) {
+    delete box.dataset.userDragged;
+    box.style.position = "";
+    box.style.margin = "";
+    box.style.left = "";
+    box.style.top = "";
+    box.style.right = "";
+    box.style.bottom = "";
+  }
   closeModelPopover();
   closeCollabPopovers();
   closePermissionPopover();
