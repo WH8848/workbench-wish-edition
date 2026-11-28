@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from checkpoints import capture_checkpoint, get_project_memory_prompt
-from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, shutdown_cli_sessions
+from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, GENERIC_ACP_POOL, shutdown_cli_sessions
 from extensions import get_enabled_rules_prompt, get_enabled_skills_prompt
 from notifier import APP_NAME, notify_windows
 from observability import get_logger
@@ -692,9 +692,11 @@ class TaskEngine:
         CODEX_POOL.cancel_run(run_id)
         AGY_POOL.cancel_run(run_id)
         DSH_POOL.cancel_run(run_id)
+        GENERIC_ACP_POOL.cancel_run(run_id)
         CODEX_POOL.invalidate_session(key)
         AGY_POOL.invalidate_session(key)
         DSH_POOL.invalidate_session(key)
+        GENERIC_ACP_POOL.invalidate_session(key)
 
     def list_notices(self):
         with self.queue_lock:
@@ -1469,9 +1471,9 @@ class TaskEngine:
             if p_cfg:
                 cfg_kind = str(p_cfg.get("kind") or "").strip()
                 preset = str(p_cfg.get("preset") or "").strip()
-                if cfg_kind in ("codex_cli", "gemini_cli", "dsh_cli", "http"):
+                if cfg_kind in ("codex_cli", "gemini_cli", "dsh_cli", "acp_cli", "http"):
                     return cfg_kind
-                if preset in ("codex_cli", "gemini_cli", "dsh_cli"):
+                if preset in ("codex_cli", "gemini_cli", "dsh_cli", "acp_cli"):
                     return preset
         return "http" if p_kind == "真实模型" else (p_kind or "mock")
 

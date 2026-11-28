@@ -23,7 +23,9 @@ _LOG = get_logger("http")
 
 from checkpoints import (
     capture_checkpoint,
+    commit_workspace_changes,
     create_run_worktree,
+    draft_commit_message,
     get_workspace_diff,
     get_worktree_status,
     list_run_checkpoints,
@@ -46,6 +48,7 @@ from providers import (
     CodexCLIProvider,
     DshCLIProvider,
     GeminiCLIProvider,
+    GenericAcpProvider,
     HTTPProvider,
     PROVIDER_CAPABILITIES,
     PROVIDER_PRESETS,
@@ -57,6 +60,7 @@ from providers import (
     launch_cli_login,
 )
 from storage import Storage
+from workspace_tools import is_safe_readonly_command, normalize_permission_mode
 
 
 ROOT = Path(__file__).resolve().parent
@@ -176,22 +180,191 @@ def _safe_resolve_inside(root_dir, rel_path=""):
     return root, target
 
 
+def _decode_process_bytes(raw):
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _pick_folder_dialog(initial_dir=""):
     code = (
-        "import sys, tkinter as tk; from tkinter import filedialog; "
+        "import json, sys, tkinter as tk; from tkinter import filedialog; "
         "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
         "p = filedialog.askdirectory(title='选择项目工作区文件夹', initialdir=sys.argv[1] or None); "
-        "print(p or ''); r.destroy()"
+        "print(json.dumps(p or '', ensure_ascii=True)); r.destroy()"
     )
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     proc = subprocess.run(
         [sys.executable, "-c", code, str(initial_dir or "")],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        env=env,
         timeout=120,
+        creationflags=flags,
     )
-    return (proc.stdout or "").strip()
+    raw_out = _decode_process_bytes(proc.stdout).strip()
+    if not raw_out:
+        return ""
+    try:
+        chosen = json.loads(raw_out)
+    except Exception:
+        chosen = raw_out
+    chosen = str(chosen or "").strip()
+    return os.path.normpath(chosen) if chosen else ""
+
+
+def _save_text_as_dialog(content, default_name="note.txt", initial_dir=""):
+    code = (
+        "import json, sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.asksaveasfilename("
+        "title='另存为文本文件', "
+        "initialfile=sys.argv[1] or 'note.txt', "
+        "initialdir=sys.argv[2] or None, "
+        "defaultextension='.txt', "
+        "filetypes=[('文本文件', '*.txt'), ('Markdown 文档', '*.md'), ('所有文件', '*.*')]"
+        "); "
+        "print(json.dumps(p or '', ensure_ascii=True)); r.destroy()"
+    )
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(default_name or "note.txt"), str(initial_dir or "")],
+        capture_output=True,
+        env=env,
+        timeout=120,
+        creationflags=flags,
+    )
+    raw_out = _decode_process_bytes(proc.stdout).strip()
+    if not raw_out:
+        return {"saved": False, "path": ""}
+    try:
+        chosen = json.loads(raw_out)
+    except Exception:
+        chosen = raw_out
+    chosen = str(chosen or "").strip()
+    if not chosen:
+        return {"saved": False, "path": ""}
+    dest = Path(os.path.normpath(chosen))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(str(content or ""), encoding="utf-8")
+    return {"saved": True, "path": str(dest)}
+
+
+def _inspect_windows_clipboard():
+    """Inspect Windows clipboard for text, file drop list (CF_HDROP), or bitmap/PNG image."""
+    res = {"has_text": False, "has_files": False, "has_image": False, "text": "", "files": []}
+    if os.name != "nt":
+        return res
+    import ctypes
+    from ctypes import wintypes
+
+    CF_BITMAP = 2
+    CF_DIB = 8
+    CF_UNICODETEXT = 13
+    CF_HDROP = 15
+    CF_DIBV5 = 17
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    shell32 = ctypes.windll.shell32
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+    shell32.DragQueryFileW.restype = wintypes.UINT
+    png_fmt = user32.RegisterClipboardFormatW("PNG")
+
+    if not user32.OpenClipboard(0):
+        return res
+    try:
+        if user32.IsClipboardFormatAvailable(CF_HDROP):
+            hdrop = user32.GetClipboardData(CF_HDROP)
+            if hdrop:
+                count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                files = []
+                for i in range(min(count, 12)):
+                    length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        shell32.DragQueryFileW(hdrop, i, buf, length + 1)
+                        p = Path(buf.value)
+                        if p.is_file():
+                            files.append(str(p))
+                if files:
+                    res["has_files"] = True
+                    res["files"] = files
+
+        if (
+            user32.IsClipboardFormatAvailable(CF_DIB)
+            or user32.IsClipboardFormatAvailable(CF_DIBV5)
+            or user32.IsClipboardFormatAvailable(CF_BITMAP)
+            or (png_fmt and user32.IsClipboardFormatAvailable(png_fmt))
+        ):
+            res["has_image"] = True
+
+        if user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if handle:
+                ptr = kernel32.GlobalLock(handle)
+                if ptr:
+                    try:
+                        txt = str(ctypes.wstring_at(ptr) or "")
+                        if txt:
+                            res["has_text"] = True
+                            res["text"] = txt[:200000]
+                    finally:
+                        kernel32.GlobalUnlock(handle)
+    except Exception:
+        pass
+    finally:
+        user32.CloseClipboard()
+    return res
+
+
+def _save_clipboard_image_upload():
+    """Export current Windows clipboard image to a temporary PNG and register it via _save_upload."""
+    if os.name != "nt":
+        raise ValueError("当前系统不支持后端直接读取剪贴板图片")
+    import tempfile
+    fd, tmp_png = tempfile.mkstemp(prefix="aiwb_clip_", suffix=".png")
+    os.close(fd)
+    tmp_path = Path(tmp_png)
+    tmp_path.unlink(missing_ok=True)
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "Add-Type -AssemblyName System.Drawing; "
+        "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
+        "if ($null -eq $img) { exit 2 }; "
+        f"$img.Save('{str(tmp_path).replace(chr(39), chr(39)*2)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+        "$img.Dispose();"
+    )
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+            capture_output=True,
+            timeout=10,
+            creationflags=flags,
+        )
+        if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise ValueError("剪贴板中未检测到可粘贴的图片")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return _save_upload(name=f"clipboard_{stamp}.png", mime="image/png", local_path=str(tmp_path))
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 class WorkbenchHandler(BaseHTTPRequestHandler):
@@ -274,6 +447,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 return self._send(200, {"ok": True, "service": "ai-workbench"})
+            if path == "/api/system/clipboard-info":
+                return self._send(200, _inspect_windows_clipboard())
             if path == "/api/events":
                 return self._handle_sse_events()
             if path == "/api/runs":
@@ -313,7 +488,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     return self._handle_list_files(proj["path"], subpath)
                 if len(bits) == 4 and bits[3] == "file-content":
                     rel = qs.get("path", [""])[0]
-                    return self._handle_read_file(proj["path"], rel)
+                    return self._handle_read_file(proj["path"], rel, project_id=project_id)
+                if len(bits) == 4 and bits[3] == "file-raw":
+                    rel = qs.get("path", [""])[0]
+                    return self._handle_raw_file(proj["path"], rel)
             if path == "/api/workspace/files":
                 ws = qs.get("dir", [""])[0]
                 subpath = qs.get("subpath", [""])[0]
@@ -322,6 +500,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 ws = qs.get("dir", [""])[0]
                 rel = qs.get("path", [""])[0]
                 return self._handle_read_file(ws or str(ROOT), rel)
+            if path == "/api/workspace/file-raw":
+                ws = qs.get("dir", [""])[0]
+                rel = qs.get("path", [""])[0]
+                return self._handle_raw_file(ws or str(ROOT), rel)
             if path == "/api/workspace/diff":
                 ws = qs.get("dir", [""])[0] or str(ROOT)
                 run_id_raw = qs.get("run_id", [""])[0]
@@ -588,6 +770,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if path == "/api/system/pick-folder":
                 chosen = _pick_folder_dialog(data.get("initial_dir") or str(ROOT))
                 return self._send(200, {"path": chosen})
+            if path == "/api/system/save-text-as":
+                res = _save_text_as_dialog(
+                    data.get("content", ""),
+                    default_name=data.get("default_name", "note.txt"),
+                    initial_dir=data.get("initial_dir", ""),
+                )
+                return self._send(200, res)
+            if path == "/api/system/clipboard-save-image":
+                att = _save_clipboard_image_upload()
+                return self._send(200, {"attachment": att})
             if path == "/api/providers":
                 saved = self.engine.storage.save_provider(data)
                 return self._send(200, {"provider": saved})
@@ -676,6 +868,19 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 if hasattr(os, "startfile"):
                     os.startfile(str(log_dir))
                 return self._send(200, {"ok": True, "path": str(log_dir)})
+            if path == "/api/workspace/git/draft-commit":
+                ws = str(data.get("dir") or "").strip() or str(ROOT)
+                return self._send(200, draft_commit_message(ws))
+            if path == "/api/workspace/git/commit":
+                ws = str(data.get("dir") or "").strip() or str(ROOT)
+                msg = str(data.get("message") or "").strip()
+                res = commit_workspace_changes(ws, msg, stage_all=bool(data.get("stage_all", True)))
+                self.engine.events.publish("workspace_changed", {"workspace_dir": ws, "committed": res.get("commit")})
+                return self._send(200, res)
+            if path == "/api/workspace/terminal/exec":
+                ws = str(data.get("dir") or "").strip() or str(ROOT)
+                cmd = str(data.get("command") or "").strip()
+                return self._handle_terminal_exec(ws, cmd, timeout_sec=data.get("timeout", 30))
             if path == "/api/workspace/memory":
                 ws = str(data.get("dir") or "").strip() or str(ROOT)
                 content = data.get("content") if "content" in data else None
@@ -836,13 +1041,31 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         rel_cur = "" if target == root else target.relative_to(root).as_posix()
         return self._send(200, {"root": str(root), "subpath": rel_cur, "entries": entries})
 
-    def _handle_read_file(self, root_dir, rel_path):
+    def _handle_read_file(self, root_dir, rel_path, project_id=None):
         if not rel_path:
             raise ValueError("缺少文件路径")
         root, target = _safe_resolve_inside(root_dir, rel_path)
         if not target.is_file():
             return self._send(404, {"error": "文件不存在"})
         size = target.stat().st_size
+        rel_posix = target.relative_to(root).as_posix()
+        ext = target.suffix.lower()
+        from urllib.parse import quote
+        if ext in IMAGE_EXTS or ext == ".svg":
+            raw_url = (
+                f"/api/projects/{project_id}/file-raw?path={quote(rel_posix)}"
+                if project_id is not None
+                else f"/api/workspace/file-raw?dir={quote(str(root))}&path={quote(rel_posix)}"
+            )
+            return self._send(200, {
+                "name": target.name,
+                "path": rel_posix,
+                "size": size,
+                "is_image": True,
+                "is_markdown": False,
+                "raw_url": raw_url,
+                "content": "",
+            })
         if size > 300 * 1024:
             raw = target.read_bytes()[: 300 * 1024]
             truncated = True
@@ -854,15 +1077,78 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         content = raw.decode("utf-8", errors="replace")
         return self._send(200, {
             "name": target.name,
-            "path": target.relative_to(root).as_posix(),
+            "path": rel_posix,
             "size": size,
             "truncated": truncated,
+            "is_image": False,
+            "is_markdown": ext in (".md", ".markdown"),
             "content": content,
         })
 
+    def _handle_raw_file(self, root_dir, rel_path):
+        if not rel_path:
+            raise ValueError("缺少文件路径")
+        _, target = _safe_resolve_inside(root_dir, rel_path)
+        if not target.is_file():
+            return self._send(404, {"error": "文件不存在"})
+        ext = target.suffix.lower()
+        if ext not in IMAGE_EXTS and ext != ".svg":
+            return self._send(400, {"error": "仅允许预览图片类媒体文件"})
+        if target.stat().st_size > 15 * 1024 * 1024:
+            return self._send(400, {"error": "图片文件过大（上限 15MB）"})
+        ctype = "image/svg+xml" if ext == ".svg" else (mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        return self._send(200, target.read_bytes(), ctype)
+
+    def _handle_terminal_exec(self, workspace_dir, command, timeout_sec=30):
+        cmd = str(command or "").strip()
+        if not cmd:
+            raise ValueError("请输入要执行的命令")
+        cwd = Path(str(workspace_dir or ROOT)).resolve()
+        if not cwd.is_dir():
+            raise ValueError(f"工作区目录不存在：{cwd}")
+        perm_mode = normalize_permission_mode(self.engine._current_permission_mode())
+        if perm_mode == "read_only" and not is_safe_readonly_command(cmd):
+            return self._send(403, {
+                "error": "当前处于「仅可查看」权限模式，仅允许只读查询命令（如 git status / ls / dir）；请先切换至「工作区内修改」或「完全权限」。"
+            })
+        timeout = max(3, min(120, int(timeout_sec or 30)))
+        import time as _time
+        t0 = _time.monotonic()
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                shell=True,
+                capture_output=True,
+                timeout=timeout,
+                creationflags=flags,
+            )
+            dur_ms = int((_time.monotonic() - t0) * 1000)
+            return self._send(200, {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "command": cmd,
+                "cwd": str(cwd),
+                "stdout": _decode_process_bytes(proc.stdout)[:24000],
+                "stderr": _decode_process_bytes(proc.stderr)[:12000],
+                "duration_ms": dur_ms,
+            })
+        except subprocess.TimeoutExpired as exc:
+            dur_ms = int((_time.monotonic() - t0) * 1000)
+            return self._send(200, {
+                "ok": False,
+                "returncode": -1,
+                "command": cmd,
+                "cwd": str(cwd),
+                "stdout": _decode_process_bytes(exc.stdout)[:12000],
+                "stderr": f"命令执行超时（>{timeout}s）",
+                "duration_ms": dur_ms,
+            })
+
     def _handle_test_provider(self, data):
         preset = str(data.get("preset", "")).strip()
-        kind = str(data.get("kind") or (preset if preset in ("codex_cli", "gemini_cli", "dsh_cli") else "http")).strip()
+        kind = str(data.get("kind") or (preset if preset in ("codex_cli", "gemini_cli", "dsh_cli", "acp_cli") else "http")).strip()
         model = str(data.get("default_model") or data.get("model") or "").strip()
         provider_id = data.get("id")
         base_url = str(data.get("base_url", "")).strip()
@@ -885,6 +1171,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 provider = GeminiCLIProvider(model=model or "auto", timeout=45)
             elif kind == "dsh_cli":
                 provider = DshCLIProvider(model=model or "deepseek-flash", timeout=45)
+            elif kind == "acp_cli":
+                provider = GenericAcpProvider(command=base_url, model=model or "auto", timeout=45, name=data.get("name") or "通用 ACP Agent")
             else:
                 provider = HTTPProvider(base_url=base_url, model=model, api_key=api_key, timeout=25)
             result = provider.test_connection()

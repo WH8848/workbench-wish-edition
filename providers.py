@@ -154,6 +154,16 @@ PROVIDER_PRESETS = [
         "hint": "本机运行 Ollama 时无需 API Key，填本机已下载的模型名即可",
     },
     {
+        "id": "acp_cli",
+        "kind": "acp_cli",
+        "name": "通用 ACP Agent",
+        "base_url": "opencode acp",
+        "default_model": "auto",
+        "models": ["auto"],
+        "needs_key": False,
+        "hint": "接入任意支持标准 ACP 协议的本地 CLI Agent（在地址栏填写启动命令，例如 opencode acp、kimi acp、qwen acp 或 claude-agent-acp）。",
+    },
+    {
         "id": "custom",
         "kind": "http",
         "name": "自定义兼容接口",
@@ -195,6 +205,19 @@ PROVIDER_CAPABILITIES = {
     },
     "dsh_cli": {
         "kind": "dsh_cli",
+        "transport": "acp",
+        "streaming": True,
+        "thinking": True,
+        "images": False,
+        "tools": True,
+        "session_reuse": True,
+        "steering": False,
+        "native_rules": False,
+        "needs_api_key": False,
+        "effort_levels": [],
+    },
+    "acp_cli": {
+        "kind": "acp_cli",
         "transport": "acp",
         "streaming": True,
         "thinking": True,
@@ -530,7 +553,7 @@ def normalize_usage(raw):
     }
 
 
-from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, JsonRpcError
+from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, GENERIC_ACP_POOL, JsonRpcError
 from workspace_tools import (
     execute_workspace_tool,
     format_tool_label,
@@ -1077,6 +1100,85 @@ class DshCLIProvider:
         return {
             "ok": True,
             "model": self.model or "deepseek-flash",
+            "reply": res["content"].strip()[:120],
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+
+class GenericAcpProvider:
+    kind = "acp_cli"
+    name = "通用 ACP Agent"
+
+    def __init__(self, command="", model="auto", timeout=180, name=None):
+        self.command = str(command or "").strip()
+        self.model = str(model or "auto").strip()
+        self.timeout = timeout
+        if name:
+            self.name = str(name)
+
+    @property
+    def capabilities(self):
+        return get_provider_capabilities(self.kind, model=self.model, provider_name=self.name)
+
+    def _resolve_argv(self):
+        import shlex
+        raw = self.command
+        if raw.lower().startswith("acp://"):
+            raw = raw[6:].strip()
+        if not raw:
+            raise ProviderError("configuration", "请在模型设置中填写 ACP Agent 启动命令（例如 opencode acp）")
+        argv = shlex.split(raw, posix=(os.name != "nt"))
+        if not argv:
+            raise ProviderError("configuration", "ACP Agent 启动命令无效")
+        exe = argv[0].strip('"')
+        resolved = find_cli_binary(exe) if not Path(exe).is_file() else exe
+        if not resolved:
+            resolved = shutil.which(exe)
+        if not resolved:
+            raise ProviderError("configuration", f"未在本机 PATH 中找到可执行文件：{exe}")
+        return [resolved] + argv[1:]
+
+    def complete(self, request, on_event=None):
+        argv = self._resolve_argv()
+        try:
+            res = GENERIC_ACP_POOL.complete_turn(
+                argv,
+                messages=request.get("messages") or [],
+                model=self.model,
+                workspace_dir=request.get("workspace_dir") or "",
+                session_key=request.get("session_key"),
+                run_id=request.get("run_id"),
+                permission_mode=request.get("permission_mode", "read_only"),
+                max_tool_calls=request.get("max_tool_calls"),
+                ephemeral=bool(request.get("fast_test") or not request.get("session_key")),
+                timeout=self.timeout,
+                on_event=on_event,
+            )
+            content = str(res.get("content") or "").strip()
+            if not content:
+                raise ProviderError("invalid_response", f"{self.name} 未返回正文内容")
+            out = {"content": content, "usage": normalize_usage(res.get("usage") or {})}
+            if res.get("reasoning"):
+                out["reasoning"] = str(res["reasoning"])
+            if res.get("trace"):
+                out["trace"] = res["trace"]
+            return out
+        except ProviderError:
+            raise
+        except TimeoutError as exc:
+            raise ProviderError("network", str(exc)) from exc
+        except (JsonRpcError, RuntimeError, OSError) as exc:
+            raise ProviderError("network", f"{self.name} ACP 调用失败：{_sanitize_error_text(exc)}") from exc
+
+    def test_connection(self):
+        t0 = time.monotonic()
+        res = self.complete({
+            "messages": [{"role": "user", "content": "请只回复四个字：连接成功"}],
+            "fast_test": True,
+        })
+        return {
+            "ok": True,
+            "model": self.model or "auto",
             "reply": res["content"].strip()[:120],
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
@@ -1915,8 +2017,27 @@ def get_model_catalog(storage):
     sections = []
 
     for p in providers:
-        kind = p.get("kind") or (p.get("preset") if p.get("preset") in ("codex_cli", "gemini_cli", "dsh_cli") else "http")
-        if kind == "dsh_cli":
+        kind = p.get("kind") or (p.get("preset") if p.get("preset") in ("codex_cli", "gemini_cli", "dsh_cli", "acp_cli") else "http")
+        if kind == "acp_cli":
+            models = [m for m in (p.get("models") or [p.get("default_model") or "auto"]) if m]
+            if (p.get("default_model") or "auto") not in models:
+                models.insert(0, p.get("default_model") or "auto")
+            items = [
+                {
+                    "id": f"p{p['id']}:{m}",
+                    "label": f"{p['name']}" if m in ("auto", "default") else f"{p['name']} · {m}",
+                    "provider_id": p["id"],
+                    "provider_name": p["name"],
+                    "service": "acp_cli",
+                    "model": m,
+                    "effort": "",
+                    "efforts": [],
+                }
+                for m in models
+            ]
+            sections.append({"title": p["name"], "kind": "acp_cli", "provider_id": p["id"], "items": items})
+
+        elif kind == "dsh_cli":
             ds_labels = {
                 "deepseek-flash": "DeepSeek-V4.1-Flash (DSH)",
                 "deepseek-v4-pro": "DeepSeek-V4-Pro (DSH)",
@@ -2122,6 +2243,7 @@ def provider_for(member, storage=None):
             "codex_cli" if profile.get("preset") == "codex_cli"
             else "gemini_cli" if profile.get("preset") == "gemini_cli"
             else "dsh_cli" if profile.get("preset") == "dsh_cli"
+            else "acp_cli" if profile.get("preset") == "acp_cli"
             else "http"
         )
         chosen_model = member.get("model") or profile["default_model"]
@@ -2131,6 +2253,8 @@ def provider_for(member, storage=None):
             return GeminiCLIProvider(model=chosen_model)
         if kind == "dsh_cli":
             return DshCLIProvider(model=chosen_model)
+        if kind == "acp_cli":
+            return GenericAcpProvider(command=profile.get("base_url", ""), model=chosen_model, name=profile.get("name"))
         return HTTPProvider(
             base_url=profile["base_url"],
             model=chosen_model,

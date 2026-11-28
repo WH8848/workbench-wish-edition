@@ -938,12 +938,16 @@ class Storage:
         preset = str(data.get("preset", "custom")).strip() or "custom"
         kind = str(data.get("kind") or "").strip()
         if not kind:
-            kind = preset if preset in ("codex_cli", "gemini_cli") else "http"
+            kind = preset if preset in ("codex_cli", "gemini_cli", "dsh_cli", "acp_cli") else "http"
         base_url = str(data.get("base_url", "")).strip()
         default_model = str(data.get("default_model", "")).strip()
-        if kind in ("codex_cli", "gemini_cli"):
+        if kind in ("codex_cli", "gemini_cli", "dsh_cli"):
             base_url = base_url or f"cli://{kind}"
+            default_model = default_model or ("deepseek-flash" if kind == "dsh_cli" else "auto")
+        elif kind == "acp_cli":
             default_model = default_model or "auto"
+            if not base_url:
+                raise ValueError("请填写 ACP Agent 启动命令（例如 opencode acp）")
         raw_models = data.get("models")
         if isinstance(raw_models, list):
             models = [str(m).strip() for m in raw_models if str(m).strip()]

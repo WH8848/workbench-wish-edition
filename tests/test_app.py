@@ -1216,6 +1216,93 @@ class WorkbenchTests(unittest.TestCase):
         msgs = self.call("GET", f"/api/runs/{rid}/messages?after=0")[1]["messages"]
         self.assertTrue(any(m["message_type"] == "notice" and "模型上下文已同步刷新" in m["content"] for m in msgs))
 
+    def test_phase4_batch2_generic_acp_rich_preview_commit_and_terminal(self):
+        import shutil, subprocess
+        from urllib.parse import quote
+        from cli_sessions import GenericAcpPool
+        from providers import GenericAcpProvider
+
+        # 1. 通用 ACP Agent 预设、配置保存与标准 ACP 协议回环调用测试
+        _, saved = self.call("POST", "/api/providers", {
+            "name": "测试自定义 ACP",
+            "kind": "acp_cli",
+            "preset": "acp_cli",
+            "base_url": "opencode acp",
+            "default_model": "auto",
+        })
+        self.assertEqual(saved["provider"]["kind"], "acp_cli")
+        _, mods = self.call("GET", "/api/models")
+        self.assertTrue(any(s["kind"] == "acp_cli" for s in mods["sections"]))
+        self.assertEqual(GenericAcpProvider(command="opencode acp").capabilities["transport"], "acp")
+
+        pool = GenericAcpPool()
+        class FakeAcpRpc:
+            alive = True
+            def send_request(self, method, params=None, **kw):
+                if method == "session/new":
+                    return {"sessionId": "g-sid-1"}
+                if method == "session/prompt":
+                    pool._handle_notification("session/update", {
+                        "sessionId": "g-sid-1",
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "来自通用 ACP 的回复"}},
+                    })
+                    return {"usage": {"inputTokens": 12, "outputTokens": 8, "totalTokens": 20}}
+                return {}
+            def send_notification(self, method, params=None):
+                pass
+        pool._ensure_started = lambda argv: ("cmd-key", FakeAcpRpc())
+        out = pool.complete_turn(["opencode", "acp"], messages=[{"role": "user", "content": "hi"}], ephemeral=True)
+        self.assertEqual(out["content"], "来自通用 ACP 的回复")
+        self.assertEqual(out["usage"]["total_tokens"], 20)
+
+        # 2. 侧栏富媒体文件预览（PNG 图片 raw 流 + Markdown 标识）
+        repo = Path(self.tmp.name) / "b2_repo"
+        repo.mkdir()
+        (repo / "README.md").write_text("# 标题\n\n**加粗**\n", encoding="utf-8")
+        # 1x1 合法 PNG 字节
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+            b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (repo / "shot.png").write_bytes(png_bytes)
+
+        _, md_info = self.call("GET", f"/api/workspace/file-content?dir={quote(str(repo))}&path=README.md")
+        self.assertTrue(md_info["is_markdown"])
+        self.assertFalse(md_info["is_image"])
+
+        _, img_info = self.call("GET", f"/api/workspace/file-content?dir={quote(str(repo))}&path=shot.png")
+        self.assertTrue(img_info["is_image"])
+        with urlopen(self.base + img_info["raw_url"]) as r_raw:
+            self.assertEqual(r_raw.status, 200)
+            self.assertIn("image/png", (r_raw.headers.get("Content-Type") or "").lower())
+            self.assertEqual(r_raw.read(), png_bytes)
+
+        # 3. Git 起草 Commit Message 与一键提交
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin)
+        env = os.environ.copy()
+        env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@local", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@local"})
+        subprocess.run([git_bin, "init"], cwd=repo, check=True, capture_output=True)
+        _, draft = self.call("POST", "/api/workspace/git/draft-commit", {"dir": str(repo)})
+        self.assertTrue(draft["has_changes"])
+        self.assertIn("README.md", draft["message"])
+        _, committed = self.call("POST", "/api/workspace/git/commit", {"dir": str(repo), "message": draft["message"]})
+        self.assertTrue(committed["ok"])
+        self.assertTrue(bool(committed["commit"]))
+
+        # 4. 轻量终端权限隔离与命令执行
+        self.call("POST", "/api/config", {"ui_prefs": {"permission_mode": "read_only"}})
+        _, ok_ro = self.call("POST", "/api/workspace/terminal/exec", {"dir": str(repo), "command": "git status -sb"})
+        self.assertTrue(ok_ro["ok"])
+        with self.assertRaises(HTTPError) as ctx_ro:
+            self.call("POST", "/api/workspace/terminal/exec", {"dir": str(repo), "command": "python -c \"print(1)\""})
+        self.assertEqual(ctx_ro.exception.code, 403)
+
+        self.call("POST", "/api/config", {"ui_prefs": {"permission_mode": "workspace_write"}})
+        _, ok_rw = self.call("POST", "/api/workspace/terminal/exec", {"dir": str(repo), "command": "python -c \"print('hello-term')\""})
+        self.assertTrue(ok_rw["ok"])
+        self.assertIn("hello-term", ok_rw["stdout"])
+
 
 if __name__ == "__main__":
     unittest.main()

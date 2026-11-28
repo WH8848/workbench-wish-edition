@@ -4914,3 +4914,195 @@ dialog.modal[open]::backdrop {
   border: 1px solid rgba(255, 255, 255, 0.08);
   color: var(--muted);
 }
+
+/* ---- 四期第二批：富媒体预览 / Git 提交栏 / 轻量终端 ---- */
+.sp-preview-img-wrap {
+  padding: 12px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  overflow: auto;
+  flex: 1;
+  background: rgba(0, 0, 0, 0.22);
+}
+.sp-preview-img-wrap img {
+  max-width: 100%;
+  max-height: 460px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  cursor: zoom-in;
+}
+.sp-preview-md {
+  padding: 12px 14px;
+  overflow: auto;
+  flex: 1;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.sp-diff-commit-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+.sp-commit-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+.sp-commit-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.sp-term-quickbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.sp-term-output {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sp-term-entry {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.26);
+  overflow: hidden;
+}
+.sp-term-entry.is-err {
+  border-color: rgba(248, 113, 113, 0.4);
+}
+.sp-term-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+.sp-term-cmd {
+  color: #e5e7eb;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-term-entry-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.sp-term-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+}
+.sp-term-code.is-ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+}
+.sp-term-code.is-err {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.16);
+}
+.sp-term-pre {
+  margin: 0;
+  padding: 8px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #d1d5db;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.sp-term-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+.sp-term-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+.sp-term-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* ---- 输入栏右键弹出菜单 ---- */
+.input-ctx-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 164px;
+  padding: 6px;
+  border-radius: 12px;
+  background: rgba(28, 30, 35, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.input-ctx-menu[hidden] {
+  display: none;
+}
+.input-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.input-ctx-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+.input-ctx-item:disabled {
+  color: rgba(255, 255, 255, 0.28);
+  cursor: default;
+}
+.input-ctx-ico {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}

@@ -835,3 +835,86 @@ def remove_run_worktree(worktree_meta, delete_branch=True, force=True):
         "branch_deleted": branch_deleted,
         "base_repo": str(base_repo) if base_repo else "",
     }
+
+
+# ---- Git 快捷起草 Commit Message 与一键提交 ----
+
+def draft_commit_message(workspace_dir):
+    """Build a concise draft commit message from current working-tree Git changes."""
+    repo_root = get_git_root(workspace_dir)
+    if not repo_root:
+        raise ValueError("当前目录不是 Git 仓库")
+    rc_st, st_out, _ = _run_git(["status", "--porcelain=v1"], repo_root, timeout=6)
+    lines = [ln for ln in (st_out or "").splitlines() if len(ln) >= 4]
+    if not lines:
+        return {"has_changes": False, "message": "", "files": [], "summary": "工作区干净，暂无待提交改动"}
+
+    added, modified, deleted = [], [], []
+    all_files = []
+    for ln in lines:
+        code = ln[:2]
+        rel = ln[3:].strip().strip('"')
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip().strip('"')
+        all_files.append(rel)
+        if "?" in code or "A" in code:
+            added.append(rel)
+        elif "D" in code:
+            deleted.append(rel)
+        else:
+            modified.append(rel)
+
+    names = [Path(f).name for f in all_files[:3]]
+    suffix = f" 等 {len(all_files)} 个文件" if len(all_files) > 3 else ""
+    if added and not modified and not deleted:
+        prefix = "feat"
+        verb = "新增"
+    elif deleted and not added and not modified:
+        prefix = "chore"
+        verb = "清理"
+    elif any("test" in f.lower() for f in all_files) and len(all_files) <= 2:
+        prefix = "test"
+        verb = "补充测试"
+    else:
+        prefix = "chore"
+        verb = "更新"
+    draft = f"{prefix}: {verb} {', '.join(names)}{suffix}"
+    _, stat_out, _ = _run_git(["diff", "--stat"], repo_root, timeout=6)
+    return {
+        "has_changes": True,
+        "message": draft,
+        "files": all_files[:40],
+        "summary": (stat_out or "").strip()[:600],
+    }
+
+
+def commit_workspace_changes(workspace_dir, message, stage_all=True):
+    """Stage and commit changes in the current Git workspace/worktree."""
+    repo_root = get_git_root(workspace_dir)
+    if not repo_root:
+        raise ValueError("当前目录不是 Git 仓库")
+    msg = str(message or "").strip()
+    if not msg:
+        raise ValueError("请填写提交说明（Commit Message）")
+    if stage_all:
+        rc_add, _, err_add = _run_git(["add", "-A"], repo_root, timeout=15)
+        if rc_add != 0:
+            raise RuntimeError(f"暂存变更失败：{err_add.strip()}")
+    rc_st, st_out, _ = _run_git(["status", "--porcelain=v1"], repo_root, timeout=6)
+    if rc_st == 0 and not (st_out or "").strip():
+        raise ValueError("当前没有需要提交的变更")
+    rc_cm, cm_out, cm_err = _run_git(["commit", "-m", msg], repo_root, timeout=15)
+    if rc_cm != 0:
+        # 若本机未配置 user.name/email，回退带工作台默认作者环境变量
+        if "user.name" in cm_err or "user.email" in cm_err or "Author identity" in cm_err:
+            rc_cm, cm_out, cm_err = _run_git(["commit", "-m", msg], repo_root, env_extra=_git_author_env(), timeout=15)
+    if rc_cm != 0:
+        raise RuntimeError(f"Git 提交失败：{(cm_err or cm_out).strip()[:280]}")
+    _, sha_out, _ = _run_git(["rev-parse", "--short", "HEAD"], repo_root, timeout=4)
+    _, br_out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo_root, timeout=4)
+    return {
+        "ok": True,
+        "commit": sha_out.strip(),
+        "branch": br_out.strip(),
+        "message": msg,
+    }

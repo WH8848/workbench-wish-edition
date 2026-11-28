@@ -1,9 +1,10 @@
-import { closeStatsPopover, compactCurrentRun, loadDetail, renderChips } from "./chat.js";
+import { closeStatsPopover, compactCurrentRun, loadDetail, openImageLightbox, renderChips } from "./chat.js";
 import { renderContent } from "./markdown.js";
 import { openExtensionsDialog, openSettingsDialog } from "./modals.js";
 import { closeCollabPopovers, closeModelPopover, closePermissionPopover, loadQuotas, persistUiPrefs, setPermissionMode } from "./providers_ui.js";
 import { getActiveProject, selectRun, showHomeView } from "./sidebar.js";
 import { $, state } from "./state.js";
+import { initTerminalTab, syncTerminalCwd } from "./terminal_ui.js";
 import { api, copyText, escapeHtml, formatFileSize, showToast, triggerDiscreteAnimation } from "./utils.js";
 import { createCurrentRunWorktree, renderWorktreeBar } from "./worktree_ui.js";
 
@@ -67,6 +68,8 @@ export function setSidePanelTab(tab) {
   });
   $("#sp-pane-files").hidden = state.sidePanelTab !== "files";
   $("#sp-pane-diff").hidden = state.sidePanelTab !== "diff";
+  const termPane = $("#sp-pane-terminal");
+  if (termPane) termPane.hidden = state.sidePanelTab !== "terminal";
   $("#sp-pane-memory").hidden = state.sidePanelTab !== "memory";
   $("#sp-pane-report").hidden = state.sidePanelTab !== "report";
   $("#sp-pane-notes").hidden = state.sidePanelTab !== "notes";
@@ -127,9 +130,18 @@ export async function loadSidePanelPreview(relPath, rowBtn) {
   document.querySelectorAll("#sp-files-list .file-entry.active").forEach((el) => el.classList.remove("active"));
   rowBtn?.classList.add("active");
   const box = $("#sp-file-preview");
+  const codeEl = $("#sp-preview-code");
+  const mdEl = $("#sp-preview-md");
+  const imgWrap = $("#sp-preview-img-wrap");
+  const imgEl = $("#sp-preview-img");
+  const modeBtn = $("#sp-preview-mode");
   box.hidden = false;
   $("#sp-preview-name").textContent = relPath;
-  $("#sp-preview-code").textContent = "正在读取…";
+  if (imgWrap) imgWrap.hidden = true;
+  if (mdEl) mdEl.hidden = true;
+  if (modeBtn) modeBtn.hidden = true;
+  codeEl.hidden = false;
+  codeEl.textContent = "正在读取…";
   try {
     const ctx = state.sidePanelFiles;
     const url = ctx.projectId
@@ -138,10 +150,32 @@ export async function loadSidePanelPreview(relPath, rowBtn) {
     const data = await api(url);
     state.sidePanelFiles.preview = data;
     $("#sp-preview-name").textContent = `${data.name}${data.truncated ? "（已截断）" : ""}`;
-    $("#sp-preview-code").textContent = data.content || "（空文件）";
+    if (data.is_image && data.raw_url && imgWrap && imgEl) {
+      codeEl.hidden = true;
+      imgEl.src = data.raw_url;
+      imgEl.alt = data.name || "图片预览";
+      imgEl.onclick = () => openImageLightbox(data.raw_url);
+      imgWrap.hidden = false;
+    } else if (data.is_markdown && mdEl && modeBtn) {
+      mdEl.innerHTML = renderContent(data.content || "（空文档）");
+      codeEl.textContent = data.content || "（空文件）";
+      mdEl.hidden = false;
+      codeEl.hidden = true;
+      modeBtn.hidden = false;
+      modeBtn.textContent = "源码";
+      modeBtn.onclick = () => {
+        const showingMd = !mdEl.hidden;
+        mdEl.hidden = showingMd;
+        codeEl.hidden = !showingMd;
+        modeBtn.textContent = showingMd ? "渲染" : "源码";
+      };
+    } else {
+      codeEl.textContent = data.content || "（空文件）";
+    }
   } catch (err) {
     state.sidePanelFiles.preview = null;
-    $("#sp-preview-code").textContent = `无法预览：${err.message}`;
+    codeEl.hidden = false;
+    codeEl.textContent = `无法预览：${err.message}`;
   }
 }
 
@@ -243,6 +277,10 @@ export async function loadSidePanelDiff(explicitBase = null) {
       state.sidePanelDiff.baseRef = "";
     }
     if (restoreBtn) restoreBtn.hidden = !state.sidePanelDiff.baseRef;
+    const commitBar = $("#sp-diff-commit-bar");
+    if (commitBar) {
+      commitBar.hidden = !diff.is_git || Boolean(state.sidePanelDiff.baseRef) || !(diff.total_files > 0);
+    }
 
     if (!diff.is_git) {
       sumEl.innerHTML = `<span>当前目录不是 Git 仓库</span>`;
@@ -386,7 +424,8 @@ export function buildStaticCommands() {
   return [
     { group: "快捷命令", title: "新建会话", sub: "返回主界面开始新任务", tag: "命令", run: () => showHomeView() },
     { group: "快捷命令", title: "压缩当前会话早期上下文", sub: "无损折叠早期对话为精简摘要，释放上下文窗口", tag: "上下文", run: () => compactCurrentRun(6) },
-    { group: "快捷命令", title: "打开侧面板：变更 Diff 与检查点回滚", sub: "查看当前 Git 变更或回滚到历史隐藏快照", tag: "侧面板", run: () => { setSidePanelOpen(true); setSidePanelTab("diff"); } },
+    { group: "快捷命令", title: "打开侧面板：变更 Diff 与检查点回滚", sub: "查看当前 Git 变更、一键提交或回滚到历史隐藏快照", tag: "侧面板", run: () => { setSidePanelOpen(true); setSidePanelTab("diff"); } },
+    { group: "快捷命令", title: "打开侧面板：轻量终端", sub: "在当前工作区或隔离分支直接运行构建/测试命令并一键把报错发给 AI", tag: "终端", run: () => { setSidePanelOpen(true); setSidePanelTab("terminal"); } },
     { group: "快捷命令", title: "开启 Git Worktree 隔离分支", sub: "为当前会话创建独立分支与工作目录，多任务并行互不干扰", tag: "Worktree", run: () => createCurrentRunWorktree() },
     { group: "快捷命令", title: "打开侧面板：项目记忆 (MEMORY.md)", sub: "编辑当前项目的持久规则与上下文记忆", tag: "侧面板", run: () => { setSidePanelOpen(true); setSidePanelTab("memory"); } },
     { group: "快捷命令", title: "打开侧面板：工作区文件", sub: "浏览并预览项目文件", tag: "侧面板", run: () => { setSidePanelOpen(true); setSidePanelTab("files"); } },
@@ -592,6 +631,7 @@ export function refreshSidePanelTab() {
   if (!state.sidePanelOpen) return;
   if (state.sidePanelTab === "files") loadSidePanelFiles(state.sidePanelFiles.subpath || "");
   else if (state.sidePanelTab === "diff") loadSidePanelDiff();
+  else if (state.sidePanelTab === "terminal") syncTerminalCwd();
   else if (state.sidePanelTab === "memory") loadSidePanelMemory();
   else if (state.sidePanelTab === "report") renderSidePanelReport();
 }
@@ -657,6 +697,49 @@ export function initSidePanel() {
     state.sidePanelDiff.comments = [];
     renderDiffCommentsBar();
   });
+  $("#sp-commit-draft")?.addEventListener("click", async () => {
+    const ctx = getSidePanelWorkspace();
+    const inputEl = $("#sp-commit-msg");
+    try {
+      const res = await api("/api/workspace/git/draft-commit", {
+        method: "POST",
+        body: JSON.stringify({ dir: ctx.dir }),
+      });
+      if (!res.has_changes) {
+        showToast(res.summary || "工作区暂无待提交改动");
+        return;
+      }
+      if (inputEl) {
+        inputEl.value = res.message || "";
+        inputEl.focus();
+      }
+      showToast("已起草提交说明，确认后点击「提交」", 1800);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $("#sp-commit-submit")?.addEventListener("click", async () => {
+    const ctx = getSidePanelWorkspace();
+    const inputEl = $("#sp-commit-msg");
+    const msg = (inputEl?.value || "").trim();
+    if (!msg) {
+      showToast("请先输入提交说明，或点击「起草」自动生成");
+      inputEl?.focus();
+      return;
+    }
+    try {
+      const res = await api("/api/workspace/git/commit", {
+        method: "POST",
+        body: JSON.stringify({ dir: ctx.dir, message: msg, stage_all: true }),
+      });
+      if (inputEl) inputEl.value = "";
+      await loadSidePanelDiff("");
+      showToast(`已提交至 ${res.branch || "当前分支"}（${res.commit || ""}）`, 2600);
+    } catch (err) {
+      showToast(err.message, 3600);
+    }
+  });
+  initTerminalTab();
   $("#sp-diff-comments-send")?.addEventListener("click", () => {
     const notes = state.sidePanelDiff.comments || [];
     if (!notes.length) return;

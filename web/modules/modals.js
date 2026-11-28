@@ -144,6 +144,7 @@ export function updateCliAuthCard(kind) {
     card.hidden = true;
     httpFields.hidden = false;
     urlInput.required = true;
+    urlInput.placeholder = kind === "acp_cli" ? "填写 ACP 启动命令，例如：opencode acp 或 kimi acp" : "https://api.deepseek.com/v1";
     return;
   }
   card.hidden = false;

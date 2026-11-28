@@ -1,4 +1,4 @@
-import { initDraggableModals, initLazyTraceDisclosure, initResizers, initWindowChrome } from "./modules/window_chrome.js";
+import { initDraggableModals, initInputContextMenu, initLazyTraceDisclosure, initResizers, initWindowChrome } from "./modules/window_chrome.js";
 import { initTimelineWindow } from "./modules/timeline.js";
 import { scrollFollow } from "./modules/scroll_follow.js";
 import { closeStatsPopover, connectEventStream, getRunQueue, loadDetail, openStatsPopover, renderChips, renderQueuedPanel, renderSendModeToggle, saveDraft, sendAction, sendMessagePayload, submitHomePrompt, submitUserMessage, toggleSendMode } from "./modules/chat.js";
@@ -578,6 +578,7 @@ function bindEvents() {
 
 async function init() {
   initWindowChrome();
+  initInputContextMenu();
   initDraggableModals();
   initResizers();
   initSidePanel();

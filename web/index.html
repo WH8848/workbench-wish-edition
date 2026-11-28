@@ -380,6 +380,7 @@
             <span class="sp-grip" aria-hidden="true">⋮⋮</span>
             <button type="button" class="sp-tab active" data-sp-tab="files">文件</button>
             <button type="button" class="sp-tab" data-sp-tab="diff">变更</button>
+            <button type="button" class="sp-tab" data-sp-tab="terminal">终端</button>
             <button type="button" class="sp-tab" data-sp-tab="memory">记忆</button>
             <button type="button" class="sp-tab" data-sp-tab="report">报告</button>
             <button type="button" class="sp-tab" data-sp-tab="notes">便签</button>
@@ -405,10 +406,15 @@
               <div class="sp-preview-head">
                 <span id="sp-preview-name" class="sp-preview-name"></span>
                 <div class="sp-preview-acts">
+                  <button type="button" id="sp-preview-mode" class="sp-mini-btn" hidden title="切换 Markdown 渲染 / 源码视图">源码</button>
                   <button type="button" id="sp-preview-attach" class="sp-mini-btn is-accent">＋ 引用到对话</button>
                   <button type="button" id="sp-preview-close" class="sp-mini-btn" title="关闭预览">✕</button>
                 </div>
               </div>
+              <div id="sp-preview-img-wrap" class="sp-preview-img-wrap" hidden>
+                <img id="sp-preview-img" src="" alt="图片预览" title="点击查看大图">
+              </div>
+              <div id="sp-preview-md" class="sp-preview-md msg-body" hidden></div>
               <pre id="sp-preview-code" class="sp-preview-code"></pre>
             </div>
           </div>
@@ -435,6 +441,31 @@
             </div>
             <div id="sp-diff-comments-list" class="sp-diff-comments-list"></div>
           </div>
+          <div id="sp-diff-commit-bar" class="sp-diff-commit-bar" hidden>
+            <input id="sp-commit-msg" type="text" class="sp-commit-input" placeholder="输入提交说明（或点「起草」自动生成）…">
+            <button type="button" id="sp-commit-draft" class="sp-mini-btn" title="根据当前变更自动起草 Commit Message">起草</button>
+            <button type="button" id="sp-commit-submit" class="sp-mini-btn is-accent" title="暂存当前全部改动并执行 git commit">提交</button>
+          </div>
+        </div>
+
+        <!-- 侧面板 Tab 3: 轻量终端与命令执行 -->
+        <div id="sp-pane-terminal" class="sp-pane" hidden>
+          <div class="sp-subbar sp-term-subbar">
+            <span id="sp-term-cwd" class="sp-crumb" title="当前命令执行目录">当前工作区</span>
+            <button type="button" id="sp-term-clear" class="sp-mini-btn" title="清空输出">清空</button>
+          </div>
+          <div class="sp-term-quickbar">
+            <button type="button" class="sp-mini-btn sp-term-quick" data-cmd="git status -sb">git status</button>
+            <button type="button" class="sp-mini-btn sp-term-quick" data-cmd="git log -n 5 --oneline">git log</button>
+            <button type="button" class="sp-mini-btn sp-term-quick" data-cmd="python -m unittest discover -s tests">unittest</button>
+          </div>
+          <div id="sp-term-output" class="sp-term-output">
+            <div class="quota-empty sp-term-empty" style="padding:14px">在当前工作区快速运行构建、测试或 Git 命令；若报错可一键发给 AI 修复。</div>
+          </div>
+          <form id="sp-term-form" class="sp-term-form">
+            <input id="sp-term-input" type="text" class="sp-term-input" autocomplete="off" placeholder="输入命令按 Enter 执行（↑/↓ 回溯历史）…">
+            <button type="submit" id="sp-term-run" class="sp-mini-btn is-accent">运行</button>
+          </form>
         </div>
 
         <!-- 侧面板 Tab 3: 项目级 Markdown 记忆 (MEMORY.md) -->

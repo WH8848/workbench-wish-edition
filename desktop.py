@@ -161,6 +161,37 @@ class WindowApi:
             user32.CloseClipboard()
         return paths
 
+    def read_clipboard_text(self):
+        """Read plain Unicode text from Windows clipboard (CF_UNICODETEXT) as WebView2 fallback."""
+        if os.name != "nt":
+            return ""
+        CF_UNICODETEXT = 13
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        if not user32.OpenClipboard(0):
+            return ""
+        try:
+            if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                return ""
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return ""
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                return str(ctypes.wstring_at(ptr) or "")
+            finally:
+                kernel32.GlobalUnlock(handle)
+        except Exception:
+            return ""
+        finally:
+            user32.CloseClipboard()
+
     def minimize(self):
         if self._window:
             self._window.minimize()

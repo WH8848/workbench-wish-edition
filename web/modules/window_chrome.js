@@ -1,8 +1,9 @@
-import { lazyTraceMarkdownStore } from "./chat.js";
+import { lazyTraceMarkdownStore, renderChips } from "./chat.js";
 import { renderContent } from "./markdown.js";
+import { attachLocalPaths } from "./modals.js";
 import { persistUiPrefs } from "./providers_ui.js";
 import { $, STORAGE_LAYOUT, state } from "./state.js";
-import { showToast, triggerDiscreteAnimation } from "./utils.js";
+import { api, copyText, showToast, triggerDiscreteAnimation } from "./utils.js";
 
 // ---- 自由拉伸各组件布局（带持久化与双击复位） ----
 
@@ -376,4 +377,255 @@ export function initLazyTraceDisclosure() {
     delete det.dataset.lazyMd;
     lazyTraceMarkdownStore.delete(tid);
   }, true);
+}
+
+// ---- 全局输入栏右键上下文菜单（剪切 / 复制 / 粘贴 / 另存为 / 全部选择） ----
+
+export function initInputContextMenu() {
+  if (document._inputCtxMenuBound) return;
+  document._inputCtxMenuBound = true;
+
+  const menu = document.createElement("div");
+  menu.id = "input-ctx-menu";
+  menu.className = "input-ctx-menu";
+  menu.setAttribute("role", "menu");
+  menu.hidden = true;
+  menu.innerHTML = `
+    <button type="button" class="input-ctx-item" data-act="cut" role="menuitem">
+      <svg class="input-ctx-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="4.5" cy="11.8" r="1.8" stroke="currentColor" stroke-width="1.25"/>
+        <circle cx="11.5" cy="11.8" r="1.8" stroke="currentColor" stroke-width="1.25"/>
+        <path d="M5.6 10.3 11.4 2.6M10.4 10.3 4.6 2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+      </svg>
+      <span>剪切</span>
+    </button>
+    <button type="button" class="input-ctx-item" data-act="copy" role="menuitem">
+      <svg class="input-ctx-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="5.2" y="5.2" width="7.6" height="7.6" rx="1.6" stroke="currentColor" stroke-width="1.25"/>
+        <path d="M10.8 5.2V3.8A1.6 1.6 0 0 0 9.2 2.2H3.8A1.6 1.6 0 0 0 2.2 3.8v5.4a1.6 1.6 0 0 0 1.6 1.6h1.4" stroke="currentColor" stroke-width="1.25"/>
+      </svg>
+      <span>复制</span>
+    </button>
+    <button type="button" class="input-ctx-item" data-act="paste" role="menuitem">
+      <svg class="input-ctx-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="3.2" y="3.2" width="9.6" height="10.6" rx="1.6" stroke="currentColor" stroke-width="1.25"/>
+        <path d="M5.8 3.2V2.6A.9.9 0 0 1 6.7 1.7h2.6a.9.9 0 0 1 .9.9v.6M5.6 7h4.8M5.6 9.8h3.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+      </svg>
+      <span>粘贴</span>
+    </button>
+    <button type="button" class="input-ctx-item" data-act="save_as" role="menuitem">
+      <svg class="input-ctx-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M8 2.4v7.4m0 0-2.6-2.6M8 9.8l2.6-2.6M3 11.8v1.2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>另存为</span>
+    </button>
+    <button type="button" class="input-ctx-item" data-act="select_all" role="menuitem">
+      <svg class="input-ctx-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.25"/>
+        <path d="m5.6 8.1 1.6 1.6 3.3-3.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>全部选择</span>
+    </button>
+  `;
+  document.body.appendChild(menu);
+
+  let activeTarget = null;
+  let savedSel = { start: 0, end: 0 };
+  let lastClipInfo = null;
+  let menuOpenSeq = 0;
+
+  const isEditableField = (el) => {
+    if (!el) return false;
+    if (el.tagName === "TEXTAREA") return !el.disabled;
+    if (el.tagName === "INPUT") {
+      const t = String(el.type || "text").toLowerCase();
+      return !el.disabled && ["text", "search", "url", "email", "password", "tel", "number"].includes(t);
+    }
+    return false;
+  };
+
+  const getComposerAttachmentTarget = (el) => {
+    if (!el) return null;
+    if (el.id === "home-input") return { arr: state.homeAttachments, box: $("#home-attach-chips") };
+    if (el.id === "message") return { arr: state.attachments, box: $("#attach-chips") };
+    return null;
+  };
+
+  const closeMenu = () => {
+    menu.hidden = true;
+    activeTarget = null;
+    lastClipInfo = null;
+  };
+
+  const replaceRange = (el, start, end, text) => {
+    const val = String(el.value || "");
+    const next = val.slice(0, start) + text + val.slice(end);
+    el.value = next;
+    const caret = start + text.length;
+    try {
+      el.setSelectionRange(caret, caret);
+    } catch (_) {}
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  const inspectClipboard = async () => {
+    try {
+      const info = await api("/api/system/clipboard-info");
+      if (info && typeof info === "object") return info;
+    } catch (_) {}
+    // 非 Windows 或接口不可用时的浏览器 API 回退
+    const out = { has_text: false, has_files: false, has_image: false, text: "", files: [] };
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const txt = await navigator.clipboard.readText();
+        if (txt) {
+          out.has_text = true;
+          out.text = txt;
+        }
+      }
+    } catch (_) {}
+    return out;
+  };
+
+  // 阻止 mousedown 抢走输入框焦点与当前选区
+  menu.addEventListener("mousedown", (e) => e.preventDefault());
+
+  menu.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".input-ctx-item[data-act]");
+    if (!btn || btn.disabled || !activeTarget) return;
+    const target = activeTarget;
+    const act = btn.dataset.act;
+    const start = savedSel.start;
+    const end = savedSel.end;
+    const val = String(target.value || "");
+    const selected = val.slice(start, end);
+    const clipSnap = lastClipInfo;
+    closeMenu();
+    target.focus();
+
+    if (act === "copy") {
+      if (selected) copyText(selected);
+    } else if (act === "cut") {
+      if (selected && !target.readOnly) {
+        copyText(selected);
+        replaceRange(target, start, end, "");
+      }
+    } else if (act === "paste") {
+      if (target.readOnly) return;
+      const clip = clipSnap || (await inspectClipboard());
+      const attTarget = getComposerAttachmentTarget(target);
+      if (attTarget && clip.has_files && Array.isArray(clip.files) && clip.files.length) {
+        await attachLocalPaths(clip.files, attTarget.arr, attTarget.box);
+      } else if (attTarget && clip.has_image) {
+        try {
+          const res = await api("/api/system/clipboard-save-image", { method: "POST", body: "{}" });
+          if (res.attachment) {
+            attTarget.arr.push(res.attachment);
+            renderChips(attTarget.box, attTarget.arr);
+            showToast("已粘贴剪贴板图片", 1500);
+          }
+        } catch (err) {
+          showToast(`粘贴图片失败：${err.message}`, 2600);
+        }
+      } else if (clip.has_text && clip.text) {
+        replaceRange(target, start, end, clip.text);
+      } else {
+        showToast("剪贴板暂无可粘贴内容", 1600);
+      }
+    } else if (act === "save_as") {
+      const out = selected || val;
+      if (!out.trim()) return;
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const initDir = state.selectedRun?.workspace_dir || state.defaultWorkspace || "";
+      try {
+        const res = await api("/api/system/save-text-as", {
+          method: "POST",
+          body: JSON.stringify({ content: out, default_name: `note-${stamp}.txt`, initial_dir: initDir }),
+        });
+        if (res.saved && res.path) {
+          showToast(`已保存至：${res.path}`, 3200);
+        }
+      } catch (err) {
+        showToast(`另存为失败：${err.message}`, 3000);
+      }
+    } else if (act === "select_all") {
+      if (typeof target.select === "function") target.select();
+    }
+  });
+
+  document.addEventListener("contextmenu", (e) => {
+    const target = e.target?.closest?.("textarea, input");
+    if (!isEditableField(target)) {
+      closeMenu();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    activeTarget = target;
+    lastClipInfo = null;
+    const seq = ++menuOpenSeq;
+    target.focus();
+    const start = typeof target.selectionStart === "number" ? target.selectionStart : 0;
+    const end = typeof target.selectionEnd === "number" ? target.selectionEnd : 0;
+    savedSel = { start, end };
+
+    const val = String(target.value || "");
+    const hasSel = end > start;
+    const hasVal = val.length > 0;
+    const isReadOnly = Boolean(target.readOnly);
+    const supportsAttachments = Boolean(getComposerAttachmentTarget(target));
+
+    const setDisabled = (act, flag) => {
+      const btn = menu.querySelector(`.input-ctx-item[data-act="${act}"]`);
+      if (btn) btn.disabled = Boolean(flag);
+    };
+    setDisabled("cut", !hasSel || isReadOnly);
+    setDisabled("copy", !hasSel);
+    // 先置灰，实时检测剪贴板确有内容再点亮（空剪贴板不常亮）
+    const pasteBtn = menu.querySelector('.input-ctx-item[data-act="paste"]');
+    const pasteLabel = pasteBtn?.querySelector("span");
+    if (pasteBtn) pasteBtn.disabled = true;
+    if (pasteLabel) pasteLabel.textContent = "粘贴";
+    setDisabled("save_as", !hasVal);
+    setDisabled("select_all", !hasVal);
+
+    if (!isReadOnly) {
+      inspectClipboard().then((info) => {
+        if (seq !== menuOpenSeq || menu.hidden) return;
+        lastClipInfo = info;
+        const canPaste = supportsAttachments
+          ? Boolean(info.has_files || info.has_image || info.has_text)
+          : Boolean(info.has_text);
+        if (pasteBtn) pasteBtn.disabled = !canPaste;
+        if (pasteLabel) {
+          if (supportsAttachments && info.has_files) pasteLabel.textContent = `粘贴文件 (${info.files.length})`;
+          else if (supportsAttachments && info.has_image) pasteLabel.textContent = "粘贴图片";
+          else pasteLabel.textContent = "粘贴";
+        }
+      }).catch(() => {});
+    }
+
+    // 若输入框位于原生 <dialog open> 内，挂载到 dialog 内部以确保浮于 top-layer 之上
+    const host = target.closest("dialog[open]") || document.body;
+    if (menu.parentElement !== host) host.appendChild(menu);
+
+    menu.hidden = false;
+    const rect = menu.getBoundingClientRect();
+    const w = rect.width || 168;
+    const h = rect.height || 184;
+    const left = Math.max(8, Math.min(e.clientX, window.innerWidth - w - 8));
+    const top = Math.max(8, Math.min(e.clientY, window.innerHeight - h - 8));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (!menu.hidden && !menu.contains(e.target)) closeMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !menu.hidden) closeMenu();
+  });
+  window.addEventListener("blur", closeMenu);
+  window.addEventListener("resize", closeMenu);
 }

@@ -1663,15 +1663,338 @@ class DshAcpPool:
             self._sessions.clear()
 
 
+class GenericAcpPool:
+    """Standards-compliant ACP JSON-RPC client pool supporting any third-party ACP CLI agent."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs = {}  # cmd_key -> _JsonRpcProcess
+        self._sessions = {}  # (cmd_key, session_key) -> {"session_id", "synced_count", "workspace_dir"}
+        self._session_meta = {}  # session_id -> (permission_mode, workspace_dir, max_tool_calls)
+        self._tool_call_counts = {}
+        self._tool_call_meta = {}
+        self._last_activity = {}
+        self._listeners_lock = threading.Lock()
+        self._listeners = {}  # session_id -> callback(update_dict)
+        self._active_runs = {}  # run_id -> (cmd_key, session_id)
+
+    def _ensure_started(self, cmd_argv):
+        argv = [str(x) for x in (cmd_argv or []) if str(x).strip()]
+        if not argv:
+            raise RuntimeError("未配置 ACP Agent 启动命令")
+        cmd_key = "\x00".join(argv)
+        with self._lock:
+            existing = self._procs.get(cmd_key)
+            if existing is not None and existing.alive:
+                return cmd_key, existing
+            if existing is not None:
+                existing.close()
+                self._procs.pop(cmd_key, None)
+            rpc = _JsonRpcProcess(
+                argv,
+                on_notification=self._handle_notification,
+                on_server_request=lambda req_id, m, p, ck=cmd_key: self._handle_server_request(ck, req_id, m, p),
+            )
+            try:
+                rpc.send_request(
+                    "initialize",
+                    {
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "ai-workbench", "version": "3.0"},
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": False, "writeTextFile": False},
+                            "terminal": False,
+                        },
+                    },
+                    timeout=25.0,
+                )
+            except Exception:
+                rpc.close()
+                raise
+            self._procs[cmd_key] = rpc
+            _LOG.info("Started generic ACP agent: %s", argv[0])
+            return cmd_key, rpc
+
+    def _handle_notification(self, method, params):
+        if method != "session/update" or not isinstance(params, dict):
+            return
+        sid = str(params.get("sessionId") or "")
+        upd = params.get("update")
+        if not sid or not isinstance(upd, dict):
+            return
+        self._last_activity[sid] = time.monotonic()
+        if str(upd.get("sessionUpdate") or "") == "tool_call":
+            tid = str(upd.get("toolCallId") or "")
+            if tid:
+                self._tool_call_meta[tid] = {
+                    "title": upd.get("title") or "",
+                    "kind": upd.get("kind") or "",
+                    "rawInput": upd.get("rawInput") if isinstance(upd.get("rawInput"), dict) else {},
+                }
+                if len(self._tool_call_meta) > 200:
+                    self._tool_call_meta.pop(next(iter(self._tool_call_meta)))
+        with self._listeners_lock:
+            cb = self._listeners.get(sid)
+        if cb is not None:
+            try:
+                cb(upd)
+            except Exception:
+                pass
+
+    def _handle_server_request(self, cmd_key, req_id, method, params):
+        rpc = self._procs.get(cmd_key)
+        if rpc is None:
+            return
+        if method == "session/request_permission":
+            sid = str((params or {}).get("sessionId") or "") if isinstance(params, dict) else ""
+            if sid:
+                self._last_activity[sid] = time.monotonic()
+            meta = self._session_meta.get(sid, ("read_only", "", None))
+            perm_mode, ws_dir, tool_budget = meta[0], meta[1], (meta[2] if len(meta) >= 3 else None)
+            used_cnt = int(self._tool_call_counts.get(sid, 0))
+            merged = dict(params) if isinstance(params, dict) else {}
+            tc = dict(merged.get("toolCall") or {}) if isinstance(merged.get("toolCall"), dict) else {}
+            tid = str(tc.get("toolCallId") or "")
+            if tid and tid in self._tool_call_meta:
+                cached = self._tool_call_meta[tid]
+                if not tc.get("title") and cached.get("title"):
+                    tc["title"] = cached["title"]
+                if (not tc.get("kind") or tc.get("kind") == "other") and cached.get("kind"):
+                    tc["kind"] = cached["kind"]
+                if not tc.get("rawInput") and cached.get("rawInput"):
+                    tc["rawInput"] = cached["rawInput"]
+                merged["toolCall"] = tc
+            result = _decide_acp_permission(perm_mode, ws_dir, merged, tool_budget=tool_budget, tool_used=used_cnt)
+            opt_id = str(((result.get("outcome") or {}).get("optionId") or "")).lower()
+            if "allow" in opt_id:
+                self._tool_call_counts[sid] = used_cnt + 1
+            rpc.send_response(req_id, result=result)
+            return
+        rpc.send_response(req_id, error={"code": -32601, "message": f"Unsupported client method: {method}"})
+
+    def cancel_run(self, run_id):
+        if run_id is None:
+            return
+        with self._listeners_lock:
+            active = self._active_runs.pop(int(run_id), None)
+        if not active:
+            return
+        cmd_key, sid = active
+        rpc = self._procs.get(cmd_key)
+        if sid and rpc is not None and rpc.alive:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": sid})
+            except Exception:
+                pass
+
+    def invalidate_session(self, session_key):
+        with self._lock:
+            for k in [k for k in self._sessions if k[1] == session_key]:
+                self._sessions.pop(k, None)
+
+    def complete_turn(
+        self,
+        cmd_argv,
+        *,
+        messages,
+        model="auto",
+        workspace_dir="",
+        session_key=None,
+        run_id=None,
+        permission_mode="read_only",
+        max_tool_calls=None,
+        ephemeral=False,
+        timeout=180.0,
+        on_event=None,
+    ):
+        cmd_key, rpc = self._ensure_started(cmd_argv)
+        perm_mode = normalize_permission_mode(permission_mode)
+        cwd = str(workspace_dir or "").strip()
+        if not cwd or not Path(cwd).is_dir():
+            cwd = str(Path.home())
+
+        sys_parts = [str(m.get("content") or "").strip() for m in (messages or []) if m.get("role") == "system"]
+        sys_prompt = "\n\n".join(p for p in sys_parts if p)
+        conv_msgs = [m for m in (messages or []) if m.get("role") != "system"]
+
+        reused = None
+        if session_key and not ephemeral:
+            with self._lock:
+                cand = self._sessions.get((cmd_key, session_key))
+                if (
+                    cand
+                    and cand.get("workspace_dir") == cwd
+                    and len(conv_msgs) > int(cand.get("synced_count", 0))
+                    and conv_msgs
+                    and conv_msgs[-1].get("role") == "user"
+                ):
+                    reused = dict(cand)
+
+        if on_event:
+            on_event({"type": "phase", "phase": "连接模型" if not reused else "读取上下文"})
+
+        if reused:
+            session_id = reused["session_id"]
+            prompt_text = str(conv_msgs[-1].get("content") or "").strip()
+        else:
+            created = rpc.send_request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=30.0)
+            session_id = str((created or {}).get("sessionId") or "")
+            if not session_id:
+                raise RuntimeError("ACP Agent 未返回 sessionId")
+            if model and str(model).lower() not in ("auto", "default"):
+                try:
+                    rpc.send_request("session/set_model", {"sessionId": session_id, "modelId": str(model)}, timeout=8.0)
+                except Exception:
+                    pass
+            role_map = {"user": "用户", "assistant": "助手"}
+            blocks = []
+            if sys_prompt:
+                blocks.append(f"【系统指令】\n{sys_prompt}")
+            if len(conv_msgs) == 1 and conv_msgs[0].get("role") == "user" and not sys_prompt:
+                prompt_text = str(conv_msgs[0].get("content") or "").strip()
+            else:
+                for m in conv_msgs:
+                    txt = str(m.get("content") or "").strip()
+                    if txt:
+                        blocks.append(f"【{role_map.get(m.get('role'), m.get('role', '用户'))}】\n{txt}")
+                prompt_text = "\n\n".join(blocks)
+
+        reasoning_parts = []
+        current_thought_buf = []
+        content_parts = []
+        trace = []
+        tool_index = {}
+        started_phase_sent = set()
+
+        def _flush_thought():
+            seg = "".join(current_thought_buf).strip()
+            current_thought_buf.clear()
+            if seg:
+                trace.append({"type": "reasoning", "text": seg})
+
+        def _on_update(upd):
+            kind = str(upd.get("sessionUpdate") or "")
+            if kind == "agent_thought_chunk":
+                c = upd.get("content")
+                delta = str(c.get("text") or "") if isinstance(c, dict) else ""
+                if delta:
+                    reasoning_parts.append(delta)
+                    current_thought_buf.append(delta)
+                    if on_event:
+                        if "thinking" not in started_phase_sent:
+                            started_phase_sent.add("thinking")
+                            on_event({"type": "phase", "phase": "深度思考"})
+                        on_event({"type": "thinking_delta", "delta": delta})
+            elif kind == "agent_message_chunk":
+                c = upd.get("content")
+                delta = str(c.get("text") or "") if isinstance(c, dict) else ""
+                if delta:
+                    _flush_thought()
+                    content_parts.append(delta)
+                    if on_event:
+                        if "text" not in started_phase_sent:
+                            started_phase_sent.add("text")
+                            on_event({"type": "phase", "phase": "生成回复"})
+                        on_event({"type": "text_delta", "delta": delta})
+            elif kind in ("tool_call", "tool_call_update"):
+                _flush_thought()
+                tid = str(upd.get("toolCallId") or "")
+                title = str(upd.get("title") or upd.get("kind") or "工具调用").strip()[:240]
+                detail = _extract_acp_tool_output(upd)
+                status = str(upd.get("status") or "running").lower()
+                if tid and tid in tool_index:
+                    entry = tool_index[tid]
+                    if detail:
+                        entry["detail"] = detail
+                else:
+                    entry = {"type": "tool", "title": title, "detail": detail}
+                    if tid:
+                        tool_index[tid] = entry
+                    trace.append(entry)
+                if on_event:
+                    on_event({"type": "phase", "phase": "调用工具"})
+                    on_event({"type": "tool", "tool_type": "tool", "tool_id": tid, "title": entry["title"], "detail": entry.get("detail") or "", "status": status})
+
+        self._session_meta[session_id] = (perm_mode, cwd, max_tool_calls)
+        self._tool_call_counts[session_id] = 0
+        self._last_activity[session_id] = time.monotonic()
+        with self._listeners_lock:
+            self._listeners[session_id] = _on_update
+            if run_id is not None:
+                self._active_runs[int(run_id)] = (cmd_key, session_id)
+
+        idle_limit = max(300.0, float(timeout))
+        max_total = max(1800.0, idle_limit * 4.0)
+        try:
+            resp = rpc.send_request(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text or "请开始处理"}]},
+                timeout=max_total,
+                idle_timeout=idle_limit,
+                get_last_activity=lambda: self._last_activity.get(session_id, time.monotonic()),
+            )
+            usage = {}
+            if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
+                u = resp["usage"]
+                usage = {
+                    "input_tokens": int(u.get("inputTokens") or u.get("input_tokens") or 0),
+                    "output_tokens": int(u.get("outputTokens") or u.get("output_tokens") or 0),
+                    "total_tokens": int(u.get("totalTokens") or u.get("total_tokens") or 0),
+                }
+            if session_key and not ephemeral:
+                with self._lock:
+                    self._sessions[(cmd_key, session_key)] = {
+                        "session_id": session_id,
+                        "synced_count": len(conv_msgs) + 1,
+                        "workspace_dir": cwd,
+                    }
+            _flush_thought()
+            out = {"content": "".join(content_parts).strip(), "usage": usage, "trace": trace}
+            reasoning = "".join(reasoning_parts).strip()
+            if reasoning:
+                out["reasoning"] = reasoning
+            return out
+        except TimeoutError:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": session_id})
+            except Exception:
+                pass
+            if session_key:
+                self.invalidate_session(session_key)
+            raise
+        except Exception:
+            if session_key:
+                self.invalidate_session(session_key)
+            raise
+        finally:
+            with self._listeners_lock:
+                self._listeners.pop(session_id, None)
+                if run_id is not None:
+                    self._active_runs.pop(int(run_id), None)
+            self._last_activity.pop(session_id, None)
+
+    def shutdown(self):
+        with self._lock:
+            for rpc in list(self._procs.values()):
+                try:
+                    rpc.close()
+                except Exception:
+                    pass
+            self._procs.clear()
+            self._sessions.clear()
+
+
 CODEX_POOL = CodexAppServerPool()
 AGY_POOL = AgyAcpPool()
 DSH_POOL = DshAcpPool()
+GENERIC_ACP_POOL = GenericAcpPool()
 
 
 def shutdown_cli_sessions():
     CODEX_POOL.shutdown()
     AGY_POOL.shutdown()
     DSH_POOL.shutdown()
+    GENERIC_ACP_POOL.shutdown()
 
 
 atexit.register(shutdown_cli_sessions)
