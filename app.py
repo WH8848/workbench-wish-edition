@@ -1,0 +1,769 @@
+import base64
+import json
+import mimetypes
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+from checkpoints import (
+    capture_checkpoint,
+    get_workspace_diff,
+    list_run_checkpoints,
+    read_project_memory,
+    restore_checkpoint,
+    save_project_memory,
+)
+from engine import SKIP_WORKSPACE_DIRS, TaskEngine
+from extensions import (
+    delete_workbench_skill,
+    is_allowed_extension_path,
+    list_extensions,
+    save_workbench_skill,
+    toggle_external_extension,
+    toggle_workbench_skill,
+)
+from providers import (
+    CodexCLIProvider,
+    DshCLIProvider,
+    GeminiCLIProvider,
+    HTTPProvider,
+    PROVIDER_PRESETS,
+    ProviderError,
+    get_cli_status,
+    get_model_catalog,
+    get_quota_summary,
+    launch_cli_login,
+)
+from storage import Storage
+
+
+ROOT = Path(__file__).resolve().parent
+WEB_ROOT = ROOT / "web"
+UPLOADS_DIR = ROOT / "uploads"
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+TEXT_EXTS = {
+    ".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".py", ".js", ".mjs", ".cjs",
+    ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".scss", ".less", ".xml", ".svg",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".log", ".sql",
+    ".sh", ".bat", ".cmd", ".ps1", ".c", ".h", ".cpp", ".hpp", ".cs", ".java",
+    ".go", ".rs", ".rb", ".php", ".vue", ".svelte", ".lua", ".r", ".kt", ".swift",
+}
+
+
+def _safe_filename(name):
+    raw = Path(str(name or "file")).name
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip(" .")
+    return (cleaned or "file")[:120]
+
+
+def _extract_attachment_text(path_obj, mime=""):
+    ext = path_obj.suffix.lower()
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(path_obj, "r") as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paras = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    txt = "".join(t.text or "" for t in p.iter() if t.tag.endswith("}t"))
+                    if txt.strip():
+                        paras.append(txt)
+            return "\n".join(paras)[:60000]
+        except Exception:
+            return ""
+    if ext in TEXT_EXTS or str(mime or "").startswith("text/"):
+        if path_obj.stat().st_size > 1_500_000:
+            return ""
+        raw = path_obj.read_bytes()
+        for enc in ("utf-8", "utf-8-sig", "gb18030"):
+            try:
+                return raw.decode(enc)[:60000]
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors="replace")[:60000]
+    return ""
+
+
+def _save_upload(name="", mime="", data_b64=None, local_path=None):
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    max_bytes = 15 * 1024 * 1024
+    if local_path:
+        src = Path(str(local_path).strip())
+        if not src.is_file():
+            raise ValueError(f"文件不存在：{src}")
+        size = src.stat().st_size
+        if size > max_bytes:
+            raise ValueError(f"文件过大（上限 15MB）：{src.name}")
+        orig_name = _safe_filename(name or src.name)
+        guessed_mime = mime or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        uid = f"{stamp}_{secrets.token_hex(4)}_{orig_name}"
+        dest = UPLOADS_DIR / uid
+        shutil.copy2(src, dest)
+    else:
+        if not data_b64:
+            raise ValueError("缺少文件内容")
+        b64 = str(data_b64)
+        if "," in b64 and b64.startswith("data:"):
+            head, b64 = b64.split(",", 1)
+            if not mime and ";" in head:
+                mime = head[5:].split(";", 1)[0]
+        raw = base64.b64decode(b64, validate=False)
+        if len(raw) > max_bytes:
+            raise ValueError("文件过大（上限 15MB）")
+        orig_name = _safe_filename(name)
+        guessed_mime = mime or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+        if "." not in orig_name:
+            ext = mimetypes.guess_extension(guessed_mime) or (".png" if guessed_mime.startswith("image/") else ".bin")
+            if ext == ".jpe":
+                ext = ".jpg"
+            orig_name = f"{orig_name}{ext}"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        uid = f"{stamp}_{secrets.token_hex(4)}_{orig_name}"
+        dest = UPLOADS_DIR / uid
+        dest.write_bytes(raw)
+        size = len(raw)
+
+    ext = dest.suffix.lower()
+    is_img = ext in IMAGE_EXTS or str(guessed_mime).startswith("image/")
+    text_excerpt = "" if is_img else _extract_attachment_text(dest, guessed_mime)
+    return {
+        "id": uid,
+        "name": orig_name,
+        "kind": "image" if is_img else "file",
+        "mime": guessed_mime,
+        "size": size,
+        "url": f"/uploads/{uid}",
+        "path": str(dest.resolve()),
+        "has_text": bool(text_excerpt),
+    }
+
+
+def _json_bytes(value):
+    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+def _safe_resolve_inside(root_dir, rel_path=""):
+    root = Path(root_dir).resolve()
+    rel = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
+    target = (root / rel).resolve() if rel else root
+    if target != root and root not in target.parents:
+        raise ValueError("无权访问工作区之外的路径")
+    return root, target
+
+
+def _pick_folder_dialog(initial_dir=""):
+    code = (
+        "import sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askdirectory(title='选择项目工作区文件夹', initialdir=sys.argv[1] or None); "
+        "print(p or ''); r.destroy()"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(initial_dir or "")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    return (proc.stdout or "").strip()
+
+
+class WorkbenchHandler(BaseHTTPRequestHandler):
+    server_version = "AIWorkbench/2.2"
+
+    def _send(self, status, payload, content_type="application/json; charset=utf-8"):
+        body = payload if isinstance(payload, bytes) else _json_bytes(payload)
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length > 25 * 1024 * 1024:
+            raise ValueError("请求体过大（单次上传上限 15MB）")
+        raw = self.rfile.read(length) if length > 0 else b""
+        return json.loads(raw.decode("utf-8") or "{}")
+
+    @property
+    def engine(self):
+        return self.server.engine
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        try:
+            if path == "/api/health":
+                return self._send(200, {"ok": True, "service": "ai-workbench"})
+            if path == "/api/events":
+                return self._handle_sse_events()
+            if path == "/api/runs":
+                inc_arch = qs.get("include_archived", ["0"])[0] == "1"
+                runs = [self.engine.enrich_run(r) for r in self.engine.storage.list_runs(include_archived=inc_arch)]
+                return self._send(200, {"runs": runs, "notices": self.engine.list_notices()})
+            if path.startswith("/api/runs/"):
+                bits = path.strip("/").split("/")
+                if len(bits) == 4 and bits[3] == "messages":
+                    run_id = int(bits[2])
+                    after = int(qs.get("after", [0])[0])
+                    return self._send(200, self.engine.storage.get_messages(run_id, after))
+                if len(bits) == 3:
+                    run = self.engine.enrich_run(self.engine.storage.get_run(int(bits[2])))
+                    if not run:
+                        return self._send(404, {"error": "任务不存在"})
+                    return self._send(200, run)
+            if path == "/api/projects":
+                return self._send(200, {"projects": self.engine.storage.list_projects()})
+            if path.startswith("/api/projects/"):
+                bits = path.strip("/").split("/")
+                project_id = int(bits[2])
+                proj = self.engine.storage.get_project(project_id)
+                if not proj:
+                    return self._send(404, {"error": "项目不存在"})
+                if len(bits) == 3:
+                    return self._send(200, proj)
+                if len(bits) == 4 and bits[3] == "files":
+                    subpath = qs.get("subpath", [""])[0]
+                    return self._handle_list_files(proj["path"], subpath)
+                if len(bits) == 4 and bits[3] == "file-content":
+                    rel = qs.get("path", [""])[0]
+                    return self._handle_read_file(proj["path"], rel)
+            if path == "/api/workspace/files":
+                ws = qs.get("dir", [""])[0]
+                subpath = qs.get("subpath", [""])[0]
+                return self._handle_list_files(ws or str(ROOT), subpath)
+            if path == "/api/workspace/file-content":
+                ws = qs.get("dir", [""])[0]
+                rel = qs.get("path", [""])[0]
+                return self._handle_read_file(ws or str(ROOT), rel)
+            if path == "/api/workspace/diff":
+                ws = qs.get("dir", [""])[0] or str(ROOT)
+                run_id_raw = qs.get("run_id", [""])[0]
+                base_ref = qs.get("base", [""])[0] or None
+                target_ref = qs.get("target", [""])[0] or None
+                diff_data = get_workspace_diff(ws, base_ref=base_ref, target_ref=target_ref)
+                cps = list_run_checkpoints(ws, int(run_id_raw)) if run_id_raw and run_id_raw.isdigit() else []
+                return self._send(200, {"diff": diff_data, "checkpoints": cps})
+            if path == "/api/workspace/memory":
+                ws = qs.get("dir", [""])[0] or str(ROOT)
+                return self._send(200, read_project_memory(self.engine.storage, ws))
+            if path == "/api/search":
+                q = qs.get("q", [""])[0]
+                ws = qs.get("dir", [""])[0] or str(ROOT)
+                res = self.engine.storage.search_all(q, limit=18)
+                res["files"] = self._search_workspace_files(ws, q, limit=18)
+                return self._send(200, res)
+            if path == "/api/providers":
+                return self._send(200, {
+                    "providers": self.engine.storage.list_providers(include_secrets=False),
+                    "presets": PROVIDER_PRESETS,
+                })
+            if path == "/api/cli/status":
+                return self._send(200, {"cli": get_cli_status()})
+            if path == "/api/extensions":
+                ws = qs.get("dir", [""])[0] or ""
+                return self._send(200, list_extensions(self.engine.storage, workspace_dir=ws))
+            if path == "/api/models":
+                return self._send(200, {"sections": get_model_catalog(self.engine.storage)})
+            if path == "/api/quotas":
+                refresh = qs.get("refresh", ["0"])[0] == "1"
+                return self._send(200, {"quotas": get_quota_summary(self.engine.storage, force_refresh=refresh)})
+            if path == "/api/usage":
+                return self._send(200, {"usage": self.engine.storage.usage_summary()})
+            if path == "/api/config":
+                return self._send(200, {
+                    "default_members": self.engine.default_members(),
+                    "default_workspace": str(ROOT),
+                    "ui_prefs": self.engine.storage.get_config("ui_prefs", {}),
+                })
+            if path == "/" or path == "/index.html":
+                return self._serve_static("index.html")
+            if path.startswith("/static/"):
+                return self._serve_static(path.removeprefix("/static/"))
+            if path.startswith("/uploads/"):
+                return self._serve_upload(unquote(path.removeprefix("/uploads/")))
+            return self._send(404, {"error": "not found"})
+        except ValueError as exc:
+            return self._send(400, {"error": str(exc)})
+        except TypeError:
+            return self._send(400, {"error": "invalid request"})
+        except Exception as exc:
+            return self._send(500, {"error": str(exc)})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            data = self._read_json()
+            if path == "/api/runs":
+                run_id = self.engine.create_run(data)
+                return self._send(201, {"id": run_id})
+            if path.startswith("/api/runs/"):
+                bits = path.strip("/").split("/")
+                run_id = int(bits[2])
+                if len(bits) == 4 and bits[3] == "messages":
+                    continue_run = bool(data.get("continue_run", True))
+                    interrupt = bool(data.get("interrupt", False))
+                    attachments = data.get("attachments") if isinstance(data.get("attachments"), list) else []
+                    result = self.engine.add_user_message(
+                        run_id,
+                        str(data.get("content", "")),
+                        continue_run=continue_run,
+                        attachments=attachments,
+                        interrupt=interrupt,
+                    )
+                    return self._send(200, result)
+                if len(bits) == 4 and bits[3] == "actions":
+                    result = self.engine.action(run_id, data.get("action"), reason=data.get("reason"))
+                    return self._send(200, result)
+                if len(bits) == 4 and bits[3] == "compact":
+                    keep_recent = data.get("keep_recent", 6)
+                    result = self.engine.compact_run(run_id, keep_recent=keep_recent, auto=False)
+                    return self._send(200, result)
+                if len(bits) == 4 and bits[3] == "members":
+                    members = data.get("members")
+                    if not isinstance(members, list) or not members:
+                        raise ValueError("成员列表不能为空")
+                    ws = data.get("workspace_dir")
+                    result = self.engine.update_members(run_id, members, workspace_dir=ws)
+                    return self._send(200, result)
+                if len(bits) == 4 and bits[3] == "update":
+                    run = self.engine.storage.get_run(run_id)
+                    if not run:
+                        raise KeyError(run_id)
+                    patch = dict(data) if isinstance(data, dict) else {}
+                    if "project_id" in patch:
+                        raw_pid = patch["project_id"]
+                        if raw_pid is not None and str(raw_pid).strip() != "":
+                            proj = self.engine.storage.get_project(int(raw_pid))
+                            if proj and "workspace_dir" not in patch:
+                                patch["workspace_dir"] = proj.get("path", "")
+                        else:
+                            patch["project_id"] = None
+                    meta_only = set(patch.keys()).issubset({"pinned", "unread", "section", "archived"})
+                    if meta_only:
+                        patch["_touch_updated"] = False
+                    updated = self.engine.storage.update_run(run_id, **patch)
+                    self.engine._emit_run_updated(run_id, "update")
+                    return self._send(200, self.engine.enrich_run(updated))
+                if len(bits) == 4 and bits[3] == "branch":
+                    run = self.engine.storage.get_run(run_id)
+                    if not run:
+                        raise KeyError(run_id)
+                    bmode = str(data.get("mode") or "full").strip().lower()
+                    if bmode not in ("full", "summary"):
+                        bmode = "full"
+                    new_id = self.engine.storage.branch_run(
+                        run_id,
+                        branch_mode=bmode,
+                        title=data.get("title"),
+                    )
+                    if not new_id:
+                        raise KeyError(run_id)
+                    self.engine._emit_run_updated(new_id, "branch")
+                    created_run = self.engine.enrich_run(self.engine.storage.get_run(new_id))
+                    return self._send(201, {"id": new_id, "run": created_run})
+                if len(bits) == 4 and bits[3] == "open-workspace":
+                    run = self.engine.storage.get_run(run_id)
+                    if not run:
+                        raise KeyError(run_id)
+                    target = Path(run.get("workspace_dir") or ROOT)
+                    if not target.exists():
+                        return self._send(400, {"error": f"目录不存在：{target}"})
+                    if hasattr(os, "startfile"):
+                        os.startfile(str(target))
+                    return self._send(200, {"ok": True, "path": str(target)})
+            if path == "/api/projects":
+                target_path = str(data.get("path", "")).strip()
+                if not target_path:
+                    raise ValueError("请选择或填写工作区路径")
+                p_obj = Path(target_path)
+                if data.get("create_dir") and not p_obj.exists():
+                    p_obj.mkdir(parents=True, exist_ok=True)
+                if not p_obj.is_dir():
+                    raise ValueError(f"文件夹不存在：{target_path}（如需自动创建请勾选“若目录不存在则新建”）")
+                name = str(data.get("name", "")).strip() or p_obj.name or target_path
+                created = self.engine.storage.create_project(
+                    name=name,
+                    path=str(p_obj.resolve()),
+                    section=str(data.get("section", "默认")),
+                    pinned=bool(data.get("pinned", False)),
+                )
+                return self._send(201, {"project": created})
+            if path.startswith("/api/projects/"):
+                bits = path.strip("/").split("/")
+                project_id = int(bits[2])
+                proj = self.engine.storage.get_project(project_id)
+                if not proj:
+                    raise KeyError(project_id)
+                if len(bits) == 3:
+                    if "path" in data and str(data["path"]).strip():
+                        p_obj = Path(str(data["path"]).strip())
+                        if data.get("create_dir") and not p_obj.exists():
+                            p_obj.mkdir(parents=True, exist_ok=True)
+                        if not p_obj.is_dir():
+                            raise ValueError(f"文件夹不存在：{p_obj}")
+                        data["path"] = str(p_obj.resolve())
+                    updated = self.engine.storage.update_project(project_id, **data)
+                    return self._send(200, {"project": updated})
+                if len(bits) == 4 and bits[3] == "open":
+                    target = Path(proj["path"])
+                    if not target.exists():
+                        return self._send(400, {"error": f"目录不存在：{target}"})
+                    if hasattr(os, "startfile"):
+                        os.startfile(str(target))
+                    return self._send(200, {"ok": True, "path": str(target)})
+                if len(bits) == 4 and bits[3] == "archive-runs":
+                    count = self.engine.storage.archive_project_runs(project_id)
+                    return self._send(200, {"ok": True, "archived_count": count})
+            if path == "/api/uploads":
+                att = _save_upload(
+                    name=data.get("name", ""),
+                    mime=data.get("mime", ""),
+                    data_b64=data.get("data_b64"),
+                    local_path=data.get("local_path"),
+                )
+                return self._send(200, {"attachment": att})
+            if path == "/api/system/pick-folder":
+                chosen = _pick_folder_dialog(data.get("initial_dir") or str(ROOT))
+                return self._send(200, {"path": chosen})
+            if path == "/api/providers":
+                saved = self.engine.storage.save_provider(data)
+                return self._send(200, {"provider": saved})
+            if path == "/api/providers/test":
+                return self._handle_test_provider(data)
+            if path == "/api/providers/enable-dsh":
+                existing = next(
+                    (
+                        p for p in self.engine.storage.list_providers(include_secrets=False)
+                        if p.get("kind") == "dsh_cli" or p.get("preset") == "dsh_cli"
+                    ),
+                    None,
+                )
+                if existing:
+                    return self._send(200, {"provider": existing, "created": False})
+                saved = self.engine.storage.save_provider({
+                    "name": "DeepSeek Harness (dsh)",
+                    "kind": "dsh_cli",
+                    "preset": "dsh_cli",
+                    "base_url": "cli://dsh_cli",
+                    "default_model": "deepseek-flash",
+                    "models": ["deepseek-flash", "deepseek-v4-pro"],
+                })
+                return self._send(200, {"provider": saved, "created": True})
+            if path == "/api/extensions/skills":
+                saved = save_workbench_skill(self.engine.storage, data)
+                return self._send(200, {"skill": saved})
+            if path == "/api/extensions/toggle":
+                updated = toggle_external_extension(
+                    self.engine.storage,
+                    data.get("id"),
+                    enabled=data.get("enabled") if "enabled" in data else None,
+                )
+                return self._send(200, {"extension": updated})
+            if path.startswith("/api/extensions/skills/"):
+                bits = path.strip("/").split("/")
+                if len(bits) == 5 and bits[4] == "toggle":
+                    updated = toggle_workbench_skill(
+                        self.engine.storage,
+                        bits[3],
+                        enabled=data.get("enabled") if "enabled" in data else None,
+                    )
+                    return self._send(200, {"skill": updated})
+            if path == "/api/extensions/open-path":
+                target = is_allowed_extension_path(data.get("path"))
+                if not target:
+                    return self._send(400, {"error": "该路径不存在或不允许直接打开"})
+                if hasattr(os, "startfile"):
+                    os.startfile(str(target))
+                return self._send(200, {"ok": True, "path": str(target)})
+            if path == "/api/workspace/checkpoints/capture":
+                ws = str(data.get("dir") or "").strip() or str(ROOT)
+                rid = int(data.get("run_id") or 0)
+                label = str(data.get("label") or "手动快照").strip()
+                cp = capture_checkpoint(ws, rid, label=label, kind="manual")
+                if not cp:
+                    return self._send(400, {"error": "当前目录不是 Git 仓库，无法创建隐藏检查点"})
+                return self._send(200, {"checkpoint": cp})
+            if path == "/api/workspace/checkpoints/restore":
+                ws = str(data.get("dir") or "").strip() or str(ROOT)
+                rid = int(data.get("run_id") or 0)
+                ref = str(data.get("ref") or "").strip()
+                res = restore_checkpoint(ws, rid, ref)
+                self.engine.events.publish("workspace_changed", {"run_id": rid, "restored": ref})
+                return self._send(200, res)
+            if path == "/api/workspace/memory":
+                ws = str(data.get("dir") or "").strip() or str(ROOT)
+                content = data.get("content") if "content" in data else None
+                enabled = bool(data.get("enabled")) if "enabled" in data else None
+                mem = save_project_memory(self.engine.storage, ws, content=content, enabled=enabled)
+                return self._send(200, mem)
+            if path == "/api/cli/login":
+                try:
+                    res = launch_cli_login(str(data.get("kind", "")).strip())
+                    return self._send(200, res)
+                except ProviderError as exc:
+                    return self._send(400, {"ok": False, "category": exc.category, "error": str(exc)})
+            if path == "/api/config":
+                resp = {}
+                if "default_members" in data:
+                    members = data.get("default_members")
+                    if not isinstance(members, list) or not members:
+                        raise ValueError("default_members 不能为空")
+                    self.engine.storage.set_config("default_members", members)
+                    resp["default_members"] = members
+                if "ui_prefs" in data:
+                    patch = data.get("ui_prefs")
+                    if not isinstance(patch, dict):
+                        raise ValueError("ui_prefs 必须是对象")
+                    current = self.engine.storage.get_config("ui_prefs", {})
+                    if not isinstance(current, dict):
+                        current = {}
+                    current.update(patch)
+                    self.engine.storage.set_config("ui_prefs", current)
+                    resp["ui_prefs"] = current
+                if not resp:
+                    raise ValueError("缺少要更新的配置项")
+                return self._send(200, resp)
+            return self._send(404, {"error": "not found"})
+        except ValueError as exc:
+            return self._send(400, {"error": str(exc)})
+        except KeyError:
+            return self._send(404, {"error": "未找到目标记录"})
+        except Exception as exc:
+            return self._send(500, {"error": str(exc)})
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            bits = path.strip("/").split("/")
+            if len(bits) == 3 and bits[0] == "api" and bits[1] == "runs":
+                rid = int(bits[2])
+                old = self.engine.storage.get_run(rid)
+                ok = self.engine.storage.delete_run(rid)
+                if not ok:
+                    return self._send(404, {"error": "任务不存在"})
+                if old:
+                    self.engine.invalidate_cli_sessions(rid, old.get("workspace_dir"))
+                self.engine._emit_run_updated(rid, "deleted")
+                return self._send(200, {"ok": True})
+            if len(bits) == 3 and bits[0] == "api" and bits[1] == "projects":
+                ok = self.engine.storage.delete_project(int(bits[2]))
+                if not ok:
+                    return self._send(404, {"error": "项目不存在"})
+                return self._send(200, {"ok": True})
+            if len(bits) == 3 and bits[0] == "api" and bits[1] == "providers":
+                ok = self.engine.storage.delete_provider(int(bits[2]))
+                if not ok:
+                    return self._send(404, {"error": "模型配置不存在"})
+                return self._send(200, {"ok": True})
+            if len(bits) == 4 and bits[0] == "api" and bits[1] == "extensions" and bits[2] == "skills":
+                ok = delete_workbench_skill(self.engine.storage, bits[3])
+                if not ok:
+                    return self._send(404, {"error": "技能不存在"})
+                return self._send(200, {"ok": True})
+            return self._send(404, {"error": "not found"})
+        except (ValueError, TypeError):
+            return self._send(400, {"error": "invalid request"})
+        except Exception as exc:
+            return self._send(500, {"error": str(exc)})
+
+    def _handle_sse_events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def _write_event(ev_name, payload):
+            chunk = f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        sub_q = self.engine.events.subscribe()
+        try:
+            _write_event("hello", {"active_streams": self.engine.get_stream_snapshot()})
+            while not self.engine.stop_event.is_set():
+                try:
+                    item = sub_q.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                ev_name, payload = item
+                _write_event(ev_name, payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            self.engine.events.unsubscribe(sub_q)
+
+    def _search_workspace_files(self, root_dir, query, limit=18):
+        q = str(query or "").strip().lower()
+        root = Path(str(root_dir or "")).resolve()
+        if not root.is_dir():
+            return []
+        matches = []
+        scanned = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_WORKSPACE_DIRS]
+            for fn in sorted(filenames):
+                if fn.startswith("~$"):
+                    continue
+                scanned += 1
+                p = Path(dirpath) / fn
+                rel = p.relative_to(root).as_posix()
+                if not q or q in rel.lower():
+                    matches.append({"name": fn, "path": rel})
+                    if len(matches) >= limit:
+                        return matches
+                if scanned >= 1200:
+                    return matches
+        return matches
+
+    def _handle_list_files(self, root_dir, subpath=""):
+        root, target = _safe_resolve_inside(root_dir, subpath)
+        if not target.is_dir():
+            return self._send(400, {"error": f"目录不存在：{target}"})
+        entries = []
+        for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            if item.name in SKIP_WORKSPACE_DIRS or item.name.startswith("~$"):
+                continue
+            rel = item.relative_to(root).as_posix()
+            try:
+                size = 0 if item.is_dir() else item.stat().st_size
+            except OSError:
+                size = 0
+            entries.append({
+                "name": item.name,
+                "path": rel,
+                "is_dir": item.is_dir(),
+                "size": size,
+            })
+            if len(entries) >= 300:
+                break
+        rel_cur = "" if target == root else target.relative_to(root).as_posix()
+        return self._send(200, {"root": str(root), "subpath": rel_cur, "entries": entries})
+
+    def _handle_read_file(self, root_dir, rel_path):
+        if not rel_path:
+            raise ValueError("缺少文件路径")
+        root, target = _safe_resolve_inside(root_dir, rel_path)
+        if not target.is_file():
+            return self._send(404, {"error": "文件不存在"})
+        size = target.stat().st_size
+        if size > 300 * 1024:
+            raw = target.read_bytes()[: 300 * 1024]
+            truncated = True
+        else:
+            raw = target.read_bytes()
+            truncated = False
+        if b"\x00" in raw[:4096]:
+            return self._send(400, {"error": "该文件为二进制文件，不支持文本预览与引用"})
+        content = raw.decode("utf-8", errors="replace")
+        return self._send(200, {
+            "name": target.name,
+            "path": target.relative_to(root).as_posix(),
+            "size": size,
+            "truncated": truncated,
+            "content": content,
+        })
+
+    def _handle_test_provider(self, data):
+        preset = str(data.get("preset", "")).strip()
+        kind = str(data.get("kind") or (preset if preset in ("codex_cli", "gemini_cli", "dsh_cli") else "http")).strip()
+        model = str(data.get("default_model") or data.get("model") or "").strip()
+        provider_id = data.get("id")
+        base_url = str(data.get("base_url", "")).strip()
+        api_key = str(data.get("api_key", "")).strip()
+
+        if provider_id:
+            existing = self.engine.storage.get_provider(int(provider_id), include_secrets=True)
+            if not existing:
+                return self._send(404, {"error": "未找到该模型配置"})
+            kind = str(data.get("kind") or existing.get("kind") or kind)
+            base_url = base_url or existing["base_url"]
+            model = model or existing["default_model"]
+            if not api_key and not data.get("clear_api_key"):
+                api_key = existing.get("api_key", "")
+
+        try:
+            if kind == "codex_cli":
+                provider = CodexCLIProvider(model=model or "auto", timeout=45)
+            elif kind == "gemini_cli":
+                provider = GeminiCLIProvider(model=model or "auto", timeout=45)
+            elif kind == "dsh_cli":
+                provider = DshCLIProvider(model=model or "deepseek-flash", timeout=45)
+            else:
+                provider = HTTPProvider(base_url=base_url, model=model, api_key=api_key, timeout=25)
+            result = provider.test_connection()
+            return self._send(200, result)
+        except ProviderError as exc:
+            return self._send(400, {"ok": False, "category": exc.category, "error": str(exc)})
+
+    def _serve_upload(self, name):
+        clean = Path(str(name or "")).name
+        if not clean or clean != str(name or "").strip("/"):
+            return self._send(404, {"error": "not found"})
+        root = UPLOADS_DIR.resolve()
+        candidate = (root / clean).resolve()
+        if root not in candidate.parents or not candidate.is_file():
+            return self._send(404, {"error": "not found"})
+        content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        return self._send(200, candidate.read_bytes(), content_type)
+
+    def _serve_static(self, name):
+        candidate = (WEB_ROOT / name).resolve()
+        if WEB_ROOT not in candidate.parents or not candidate.is_file():
+            return self._send(404, {"error": "not found"})
+        content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+        if content_type.startswith(("text/", "application/javascript")):
+            content_type = f"{content_type}; charset=utf-8"
+        return self._send(200, candidate.read_bytes(), content_type)
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("AI_WORKBENCH_QUIET") != "1":
+            super().log_message(fmt, *args)
+
+
+def make_server(host=None, port=None, db_path=None):
+    storage = Storage(db_path or os.environ.get("AI_WORKBENCH_DB", str(ROOT / "workbench.db")))
+    engine = TaskEngine(storage)
+    bind_host = host if host is not None else os.environ.get("AI_WORKBENCH_HOST", "127.0.0.1")
+    bind_port = port if port is not None else os.environ.get("AI_WORKBENCH_PORT", "8765")
+    server = ThreadingHTTPServer((bind_host, int(bind_port)), WorkbenchHandler)
+    server.daemon_threads = True
+    server.engine = engine
+    return server
+
+
+if __name__ == "__main__":
+    server = make_server()
+    print(f"AI workbench listening on http://{server.server_address[0]}:{server.server_address[1]}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.engine.shutdown()
+        server.server_close()

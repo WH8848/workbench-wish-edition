@@ -1,0 +1,997 @@
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def mask_secret(secret):
+    value = str(secret or "").strip()
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "*" * len(value)
+    return f"{value[:4]}****{value[-4:]}"
+
+
+def estimate_tokens(text):
+    """Lightweight CJK-aware token count estimate for context breakdown."""
+    s = str(text or "")
+    if not s:
+        return 0
+    cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef")
+    other = len(s) - cjk
+    return max(1, int(round(cjk * 0.72 + other * 0.26)))
+
+
+def infer_context_limit(model_name, provider_name=""):
+    """Infer model context window size (tokens) from model/provider name."""
+    m = str(model_name or "").lower()
+    p = str(provider_name or "").lower()
+    if "gemini" in m or "deepseek-flash" in m or "deepseek-v4" in m or ("antigravity" in p and m in ("", "auto", "default")):
+        return 1_000_000
+    if "claude" in m:
+        return 200_000
+    if "gpt-6" in m or "gpt-5" in m or ("codex" in p and m in ("", "auto", "default")):
+        return 400_000
+    if "o3" in m or "o4" in m or "o1" in m:
+        return 200_000
+    if "ollama" in p or any(k in m for k in ("llama", "mistral", "gemma", "phi-", "qwen2.5:")):
+        return 32_000
+    if "deepseek" in m or "qwen" in m or "kimi" in m or "moonshot" in m or "glm" in m or "gpt-4" in m:
+        return 128_000
+    return 128_000
+
+
+def compute_compaction_threshold(model_name, provider_name="", quality_cap=120_000):
+    """Return (trigger_tokens, model_limit) using min(70% of model window, quality_cap)."""
+    limit = infer_context_limit(model_name, provider_name)
+    trigger = min(int(limit * 0.70), int(quality_cap))
+    return max(8_000, trigger), limit
+
+
+class Storage:
+    def __init__(self, path):
+        self.path = str(path)
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS projects (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL,
+              path TEXT NOT NULL,
+              section TEXT NOT NULL DEFAULT '默认',
+              pinned INTEGER NOT NULL DEFAULT 0,
+              collapsed INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              title TEXT NOT NULL,
+              goal TEXT NOT NULL,
+              acceptance TEXT NOT NULL DEFAULT '',
+              mode TEXT NOT NULL,
+              members_json TEXT NOT NULL,
+              phase TEXT NOT NULL DEFAULT 'coordinator',
+              status TEXT NOT NULL DEFAULT 'queued',
+              current_attempt INTEGER NOT NULL DEFAULT 0,
+              last_error TEXT,
+              pending_question TEXT,
+              resume_phase TEXT,
+              workspace_dir TEXT NOT NULL DEFAULT '',
+              project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+              archived INTEGER NOT NULL DEFAULT 0,
+              total_tokens INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+              sender_type TEXT NOT NULL,
+              sender_name TEXT NOT NULL,
+              content TEXT NOT NULL,
+              message_type TEXT NOT NULL DEFAULT 'message',
+              meta_json TEXT NOT NULL DEFAULT '{}',
+              created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS attempts (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+              phase TEXT NOT NULL,
+              owner_id TEXT NOT NULL,
+              attempt_no INTEGER NOT NULL,
+              status TEXT NOT NULL,
+              error_type TEXT,
+              input_ref TEXT,
+              result_ref TEXT,
+              provider_name TEXT NOT NULL DEFAULT '',
+              model_name TEXT NOT NULL DEFAULT '',
+              tokens INTEGER NOT NULL DEFAULT 0,
+              duration_ms INTEGER NOT NULL DEFAULT 0,
+              usage_json TEXT NOT NULL DEFAULT '{}',
+              created_at TEXT NOT NULL,
+              finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS providers (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL,
+              kind TEXT NOT NULL DEFAULT 'http',
+              preset TEXT NOT NULL DEFAULT 'custom',
+              base_url TEXT NOT NULL,
+              api_key TEXT NOT NULL DEFAULT '',
+              default_model TEXT NOT NULL,
+              models_json TEXT NOT NULL DEFAULT '[]',
+              is_default INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_config (
+              key TEXT PRIMARY KEY,
+              value_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            """)
+            self._migrate()
+            self.conn.commit()
+
+    def _migrate(self):
+        """Safely add newly introduced columns to existing databases."""
+        migrations = [
+            ("runs", "workspace_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("runs", "project_id", "INTEGER"),
+            ("runs", "archived", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "unread", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "section", "TEXT NOT NULL DEFAULT ''"),
+            ("runs", "total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "round_started_attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "context_summary", "TEXT NOT NULL DEFAULT ''"),
+            ("runs", "summary_until_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("messages", "meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("attempts", "provider_name", "TEXT NOT NULL DEFAULT ''"),
+            ("attempts", "model_name", "TEXT NOT NULL DEFAULT ''"),
+            ("attempts", "tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("attempts", "duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("attempts", "usage_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("providers", "kind", "TEXT NOT NULL DEFAULT 'http'"),
+        ]
+        for table, col, ddl in migrations:
+            cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def _run_dict(self, row):
+        if not row:
+            return None
+        d = dict(row)
+        d["members"] = json.loads(d.pop("members_json"))
+        d["archived"] = bool(d.get("archived", 0))
+        d["pinned"] = bool(d.get("pinned", 0))
+        d["unread"] = bool(d.get("unread", 0))
+        d["section"] = str(d.get("section") or "")
+        d["context_summary"] = str(d.get("context_summary") or "")
+        d["summary_until_msg_id"] = int(d.get("summary_until_msg_id") or 0)
+        return d
+
+    def _project_dict(self, row):
+        if not row:
+            return None
+        d = dict(row)
+        d["pinned"] = bool(d.get("pinned", 0))
+        d["collapsed"] = bool(d.get("collapsed", 0))
+        return d
+
+    def _msg_dict(self, row):
+        d = dict(row)
+        try:
+            d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+        except Exception:
+            d["meta"] = {}
+        return d
+
+    def _provider_dict(self, row, include_secrets=False):
+        if not row:
+            return None
+        d = dict(row)
+        d["models"] = json.loads(d.pop("models_json") or "[]")
+        d["is_default"] = bool(d.get("is_default"))
+        raw_key = d.get("api_key", "")
+        d["has_api_key"] = bool(raw_key)
+        d["api_key_masked"] = mask_secret(raw_key)
+        if not include_secrets:
+            d.pop("api_key", None)
+        return d
+
+    def create_run(self, title, goal, acceptance, mode, members, workspace_dir="", project_id=None):
+        stamp = now_iso()
+        initial_phase = "direct" if mode == "direct" else "coordinator"
+        with self.lock:
+            ws = str(workspace_dir or "").strip()
+            pid = int(project_id) if project_id is not None and str(project_id).strip() != "" else None
+            if pid and not ws:
+                proj = self.conn.execute("SELECT path FROM projects WHERE id=?", (pid,)).fetchone()
+                if proj:
+                    ws = proj["path"]
+            cur = self.conn.execute(
+                "INSERT INTO runs(title, goal, acceptance, mode, members_json, phase, workspace_dir, project_id, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    title,
+                    goal,
+                    acceptance,
+                    mode,
+                    json.dumps(members, ensure_ascii=False),
+                    initial_phase,
+                    ws,
+                    pid,
+                    stamp,
+                    stamp,
+                ),
+            )
+            if pid:
+                self.conn.execute("UPDATE projects SET updated_at=? WHERE id=?", (stamp, pid))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def get_run(self, run_id):
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            result = self._run_dict(row)
+            if result:
+                result["message_count"] = self.conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE run_id=?", (run_id,)
+                ).fetchone()[0]
+                result["next_message_id"] = self.conn.execute(
+                    "SELECT COALESCE(MAX(id),0)+1 FROM messages WHERE run_id=?", (run_id,)
+                ).fetchone()[0]
+                result["review_rounds"] = self.conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE run_id=? AND phase='reviewer' AND status='success' AND id > ?",
+                    (run_id, int(result.get("round_started_attempt") or 0)),
+                ).fetchone()[0]
+                attempt_rows = self.conn.execute(
+                    "SELECT id, phase, owner_id, attempt_no, status, error_type, provider_name, model_name, tokens, duration_ms, usage_json, created_at, finished_at "
+                    "FROM attempts WHERE run_id=? ORDER BY id ASC",
+                    (run_id,),
+                ).fetchall()
+                attempts_list = [dict(r) for r in attempt_rows]
+                result["attempts"] = list(reversed(attempts_list[-20:]))
+
+                # 计算完整的会话统计、Token 用量与上下文占用
+                msg_rows = self.conn.execute(
+                    "SELECT id, sender_type, content, message_type, created_at FROM messages WHERE run_id=? ORDER BY id ASC", (run_id,)
+                ).fetchall()
+                user_turns = sum(1 for r in msg_rows if r["sender_type"] == "user")
+                if user_turns == 0 and (msg_rows or attempts_list):
+                    user_turns = 1
+                success_steps = sum(1 for a in attempts_list if a["status"] == "success")
+                total_steps = len(attempts_list)
+                model_duration_ms = sum(int(a.get("duration_ms") or 0) for a in attempts_list)
+                avg_step_ms = int(round(model_duration_ms / success_steps)) if success_steps > 0 else 0
+
+                tot_tokens = 0
+                tot_input = 0
+                tot_uncached = 0
+                tot_cached = 0
+                tot_output = 0
+                tot_reasoning = 0
+                latest_input = 0
+                latest_output = 0
+                latest_input_at = ""
+                latest_input_cached = 0
+                last_model = ""
+                last_provider = ""
+
+                for a in attempts_list:
+                    if a.get("model_name"):
+                        last_model = a["model_name"]
+                    if a.get("provider_name"):
+                        last_provider = a["provider_name"]
+                    u = {}
+                    try:
+                        u = json.loads(a.get("usage_json") or "{}")
+                    except Exception:
+                        u = {}
+                    if not isinstance(u, dict):
+                        u = {}
+                    a_tot = int(u.get("total_tokens") or a.get("tokens") or 0)
+                    a_in = int(u.get("input_tokens") or 0)
+                    a_cached = int(u.get("cached_tokens") or 0)
+                    a_uncached = int(u.get("uncached_input_tokens") or max(0, a_in - a_cached))
+                    a_out = int(u.get("output_tokens") or 0)
+                    a_reason = int(u.get("reasoning_tokens") or 0)
+
+                    tot_tokens += a_tot
+                    tot_input += a_in
+                    tot_cached += a_cached
+                    tot_uncached += a_uncached
+                    tot_output += a_out
+                    tot_reasoning += a_reason
+                    if a_in > 0:
+                        latest_input = a_in
+                        latest_output = a_out
+                        latest_input_at = str(a.get("created_at") or "")
+                        latest_input_cached = a_cached
+
+                if tot_tokens == 0 and int(result.get("total_tokens") or 0) > 0:
+                    tot_tokens = int(result["total_tokens"])
+
+                cache_hit_pct = int(round(tot_cached / tot_input * 100)) if tot_input > 0 else None
+                if model_duration_ms > 0:
+                    tps_basis = tot_output if tot_output > 0 else tot_tokens
+                    tps = int(round(tps_basis / (model_duration_ms / 1000.0))) if tps_basis > 0 else 0
+                else:
+                    tps = 0
+
+                # 上下文拆解（按当前阶段模型上限 + 有效上下文锚点计算）
+                members = result.get("members") or []
+                phase_role_map = {"coordinator": "协调", "executor": "执行", "reviewer": "复核", "reporter": "汇报"}
+                cur_phase = str(result.get("phase") or "coordinator")
+                if result.get("mode") == "collaboration":
+                    want_role = phase_role_map.get(cur_phase, "协调")
+                    active_member = next((m for m in members if m.get("role") == want_role), members[0] if members else {})
+                else:
+                    active_member = members[0] if members else {}
+                ctx_model = active_member.get("model") or last_model or ""
+                ctx_provider = active_member.get("provider_name") or last_provider or ""
+                trigger_tokens, limit_tokens = compute_compaction_threshold(ctx_model, ctx_provider)
+
+                sys_est = 160 + estimate_tokens(result.get("title", "")) + estimate_tokens(result.get("goal", "")) + estimate_tokens(result.get("acceptance", ""))
+                mem_est = 0
+                try:
+                    from checkpoints import read_project_memory
+                    mem_info = read_project_memory(self, result.get("workspace_dir"))
+                    mem_est = int(mem_info.get("tokens") or 0)
+                except Exception:
+                    mem_est = 0
+                ext_est = 0
+                try:
+                    from extensions import get_injected_context_tokens
+                    ext_est = int(get_injected_context_tokens(self, workspace_dir=result.get("workspace_dir")) or 0)
+                except Exception:
+                    ext_est = 0
+                tools_est = (260 if result.get("workspace_dir") else 0) + (240 if result.get("mode") == "collaboration" else 60) + mem_est + ext_est
+
+                summary_until = int(result.get("summary_until_msg_id") or 0)
+                summary_txt = str(result.get("context_summary") or "")
+                summary_est = estimate_tokens(summary_txt) if summary_txt else 0
+                compacted_count = sum(1 for r in msg_rows if r["sender_type"] != "system" and int(r["id"]) <= summary_until)
+                active_msg_rows = [r for r in msg_rows if r["sender_type"] != "system" and int(r["id"]) > summary_until]
+                msgs_est = summary_est + sum(estimate_tokens(r["content"]) + 8 for r in active_msg_rows)
+                est_total = sys_est + tools_est + msgs_est
+
+                # 上下文窗口占用估算：
+                # 1) 协作模式每阶段均为独立新上下文（ephemeral），不沿用上一阶段多轮工具循环的累计计费 input_tokens
+                # 2) 直连模式下，CLI/Agent 单次 attempt 内若有多次内部工具调用，usage.input_tokens 是多步累计计费值而非单次窗口大小，
+                #    因此仅在非累计、且发生在最近一次压缩之后时做有界系统开销校正，避免把几十万累计计费 Token 误算为“系统提示词”
+                last_compact_at = ""
+                for r in reversed(msg_rows):
+                    if r["message_type"] == "compaction":
+                        last_compact_at = str(r["created_at"] or "")
+                        break
+                has_fresh_compaction = bool(last_compact_at and (not latest_input_at or last_compact_at >= latest_input_at))
+
+                if result.get("mode") == "direct" and latest_input > 0 and not has_fresh_compaction:
+                    raw_used = latest_input + latest_output
+                    # 超过本地估算 16k 且超过 2 倍的通常是单次 Agent 内多轮工具调用的累计计费，不覆盖窗口占用
+                    likely_cumulative_tool_loop = raw_used > max(est_total * 2.2, est_total + 16_000) and latest_input_cached > est_total
+                    if not likely_cumulative_tool_loop and raw_used > est_total:
+                        overhead = min(raw_used - est_total, 14_000)
+                        sys_est += overhead
+                        used_tokens = est_total + overhead
+                    else:
+                        used_tokens = est_total
+                else:
+                    used_tokens = est_total
+
+                ctx_pct = round(min(100.0, (used_tokens / limit_tokens) * 100.0), 1) if limit_tokens > 0 else 0.0
+
+                result["stats"] = {
+                    "turns": user_turns,
+                    "steps": success_steps,
+                    "total_attempts": total_steps,
+                    "model_duration_ms": model_duration_ms,
+                    "avg_step_ms": avg_step_ms,
+                    "tps": tps,
+                    "tokens": {
+                        "total": tot_tokens,
+                        "input": tot_input,
+                        "uncached_input": tot_uncached,
+                        "cached": tot_cached,
+                        "output": tot_output,
+                        "reasoning": tot_reasoning,
+                        "cache_hit_pct": cache_hit_pct,
+                    },
+                    "context": {
+                        "used": used_tokens,
+                        "limit": limit_tokens,
+                        "trigger_tokens": trigger_tokens,
+                        "percent": ctx_pct,
+                        "system": sys_est,
+                        "tools": tools_est,
+                        "memory": mem_est,
+                        "messages": msgs_est,
+                        "compacted_count": compacted_count,
+                        "active_messages": len(active_msg_rows),
+                        "model": ctx_model or "auto",
+                    },
+                }
+            return result
+
+    def list_runs(self, include_archived=False):
+        with self.lock:
+            if include_archived:
+                rows = self.conn.execute(
+                    "SELECT * FROM runs ORDER BY COALESCE(pinned, 0) DESC, updated_at DESC, id DESC"
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM runs WHERE COALESCE(archived, 0)=0 "
+                    "ORDER BY COALESCE(pinned, 0) DESC, updated_at DESC, id DESC"
+                ).fetchall()
+            return [self._run_dict(r) for r in rows]
+
+    def search_all(self, query, limit=20):
+        q = str(query or "").strip()
+        if not q:
+            return {"runs": [], "messages": []}
+        like = f"%{q}%"
+        q_low = q.lower()
+
+        def make_snippet(text):
+            s = " ".join(str(text or "").split())
+            idx = s.lower().find(q_low)
+            if idx == -1:
+                return s[:120]
+            start = max(0, idx - 32)
+            end = min(len(s), idx + len(q) + 64)
+            prefix = "…" if start > 0 else ""
+            suffix = "…" if end < len(s) else ""
+            return f"{prefix}{s[start:end]}{suffix}"
+
+        with self.lock:
+            run_rows = self.conn.execute(
+                "SELECT id, title, goal, mode, status, updated_at, archived FROM runs "
+                "WHERE title LIKE ? OR goal LIKE ? ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (like, like, int(limit)),
+            ).fetchall()
+            runs_out = [
+                {
+                    "id": r["id"],
+                    "title": r["title"],
+                    "mode": r["mode"],
+                    "status": r["status"],
+                    "updated_at": r["updated_at"],
+                    "archived": bool(r["archived"]),
+                    "snippet": make_snippet(r["goal"] or r["title"]),
+                }
+                for r in run_rows
+            ]
+
+            msg_rows = self.conn.execute(
+                "SELECT m.id, m.run_id, m.sender_type, m.sender_name, m.content, m.created_at, r.title AS run_title "
+                "FROM messages m JOIN runs r ON r.id = m.run_id "
+                "WHERE m.sender_type != 'system' AND m.content LIKE ? "
+                "ORDER BY m.id DESC LIMIT ?",
+                (like, int(limit)),
+            ).fetchall()
+            msgs_out = [
+                {
+                    "message_id": m["id"],
+                    "run_id": m["run_id"],
+                    "run_title": m["run_title"],
+                    "sender_type": m["sender_type"],
+                    "sender_name": m["sender_name"],
+                    "created_at": m["created_at"],
+                    "snippet": make_snippet(m["content"]),
+                }
+                for m in msg_rows
+            ]
+            return {"runs": runs_out, "messages": msgs_out}
+
+    def delete_run(self, run_id):
+        with self.lock:
+            cur = self.conn.execute("DELETE FROM runs WHERE id=?", (run_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def update_run(self, run_id, **changes):
+        allowed = {
+            "phase",
+            "status",
+            "current_attempt",
+            "last_error",
+            "pending_question",
+            "resume_phase",
+            "title",
+            "workspace_dir",
+            "project_id",
+            "archived",
+            "pinned",
+            "unread",
+            "section",
+            "total_tokens",
+            "round_started_attempt",
+            "context_summary",
+            "summary_until_msg_id",
+        }
+        touch_updated = changes.pop("_touch_updated", True)
+        changes = {k: v for k, v in changes.items() if k in allowed}
+        if not changes:
+            return self.get_run(run_id)
+        for flag in ("archived", "pinned", "unread"):
+            if flag in changes:
+                changes[flag] = 1 if changes[flag] else 0
+        if "section" in changes:
+            changes["section"] = str(changes["section"] or "").strip()[:40]
+        if "title" in changes:
+            changes["title"] = str(changes["title"] or "").strip()[:120] or "未命名会话"
+        if "project_id" in changes:
+            raw_pid = changes["project_id"]
+            changes["project_id"] = int(raw_pid) if raw_pid is not None and str(raw_pid).strip() != "" else None
+        if touch_updated:
+            changes["updated_at"] = now_iso()
+        assignments = ", ".join(f"{k}=?" for k in changes)
+        with self.lock:
+            self.conn.execute(f"UPDATE runs SET {assignments} WHERE id=?", (*changes.values(), run_id))
+            self.conn.commit()
+        return self.get_run(run_id)
+
+    def branch_run(self, run_id, branch_mode="full", title=None):
+        """Clone an existing conversation into an independent branch."""
+        src = self.get_run(run_id)
+        if not src:
+            return None
+        stamp = now_iso()
+        base_title = str(title or "").strip() or f"{src['title']} (分支)"
+        base_title = base_title[:120]
+        src_msgs = (self.get_messages(run_id, after=0) or {}).get("messages") or []
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO runs(title, goal, acceptance, mode, members_json, phase, status, workspace_dir, project_id, section, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    base_title,
+                    src["goal"],
+                    src.get("acceptance", ""),
+                    src["mode"],
+                    json.dumps(src["members"], ensure_ascii=False),
+                    "direct" if src["mode"] == "direct" else "coordinator",
+                    "completed",
+                    src.get("workspace_dir", ""),
+                    src.get("project_id"),
+                    src.get("section", ""),
+                    stamp,
+                    stamp,
+                ),
+            )
+            new_id = cur.lastrowid
+            if branch_mode == "summary":
+                non_sys = [m for m in src_msgs if m.get("sender_type") != "system"]
+                tail = non_sys[-4:] if non_sys else []
+                parts = [f"从会话「{src['title']}」创建的精简上下文分支。"]
+                for m in tail:
+                    who = "用户" if m.get("sender_type") == "user" else (m.get("sender_name") or "AI")
+                    snippet = str(m.get("content") or "").strip()[:600]
+                    if snippet:
+                        parts.append(f"**{who}**：{snippet}")
+                self.conn.execute(
+                    "INSERT INTO messages(run_id, sender_type, sender_name, content, message_type, meta_json, created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (new_id, "system", "系统", "\n\n".join(parts), "branch_summary", "{}", stamp),
+                )
+            else:
+                for m in src_msgs:
+                    if m.get("sender_type") == "system":
+                        continue
+                    self.conn.execute(
+                        "INSERT INTO messages(run_id, sender_type, sender_name, content, message_type, meta_json, created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (
+                            new_id,
+                            m["sender_type"],
+                            m["sender_name"],
+                            m["content"],
+                            m.get("message_type", "message"),
+                            json.dumps(m.get("meta") or {}, ensure_ascii=False),
+                            m.get("created_at") or stamp,
+                        ),
+                    )
+                self.conn.execute(
+                    "INSERT INTO messages(run_id, sender_type, sender_name, content, message_type, meta_json, created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (new_id, "system", "系统", f"已从「{src['title']}」创建聊天分支，可在此独立继续对话。", "branch_notice", "{}", stamp),
+                )
+            self.conn.commit()
+            return new_id
+
+    # ---- Projects ----
+
+    def list_projects(self):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM projects ORDER BY pinned DESC, updated_at DESC, id DESC"
+            ).fetchall()
+            return [self._project_dict(r) for r in rows]
+
+    def get_project(self, project_id):
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            return self._project_dict(row)
+
+    def create_project(self, name, path, section="默认", pinned=False):
+        name = str(name or "").strip()
+        path = str(path or "").strip()
+        section = str(section or "默认").strip() or "默认"
+        if not name:
+            raise ValueError("请填写项目名称")
+        if not path:
+            raise ValueError("请选择或填写工作区路径")
+        stamp = now_iso()
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO projects(name, path, section, pinned, collapsed, created_at, updated_at) VALUES(?,?,?,?,0,?,?)",
+                (name, path, section, 1 if pinned else 0, stamp, stamp),
+            )
+            self.conn.commit()
+            return self.get_project(cur.lastrowid)
+
+    def update_project(self, project_id, **changes):
+        allowed = {"name", "path", "section", "pinned", "collapsed"}
+        clean = {}
+        for k, v in changes.items():
+            if k not in allowed:
+                continue
+            if k in ("pinned", "collapsed"):
+                clean[k] = 1 if v else 0
+            else:
+                val = str(v or "").strip()
+                if k in ("name", "path") and not val:
+                    raise ValueError("项目名称和路径不能为空")
+                clean[k] = val or ("默认" if k == "section" else val)
+        if not clean:
+            return self.get_project(project_id)
+        clean["updated_at"] = now_iso()
+        assignments = ", ".join(f"{k}=?" for k in clean)
+        with self.lock:
+            cur = self.conn.execute(f"UPDATE projects SET {assignments} WHERE id=?", (*clean.values(), project_id))
+            if cur.rowcount == 0:
+                raise KeyError(project_id)
+            if "path" in clean:
+                self.conn.execute("UPDATE runs SET workspace_dir=? WHERE project_id=?", (clean["path"], project_id))
+            self.conn.commit()
+        return self.get_project(project_id)
+
+    def delete_project(self, project_id):
+        with self.lock:
+            self.conn.execute("UPDATE runs SET project_id=NULL WHERE project_id=?", (project_id,))
+            cur = self.conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def archive_project_runs(self, project_id):
+        stamp = now_iso()
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE runs SET archived=1, updated_at=? WHERE project_id=? AND COALESCE(archived, 0)=0",
+                (stamp, project_id),
+            )
+            self.conn.commit()
+            return cur.rowcount
+
+    def update_run_members(self, run_id, members, workspace_dir=None):
+        stamp = now_iso()
+        with self.lock:
+            if workspace_dir is not None:
+                self.conn.execute(
+                    "UPDATE runs SET members_json=?, workspace_dir=?, updated_at=? WHERE id=?",
+                    (json.dumps(members, ensure_ascii=False), str(workspace_dir).strip(), stamp, run_id),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE runs SET members_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(members, ensure_ascii=False), stamp, run_id),
+                )
+            self.conn.commit()
+        return self.get_run(run_id)
+
+    def add_message(self, run_id, sender_type, sender_name, content, message_type="message", meta=None):
+        if not content:
+            raise ValueError("message content is required")
+        stamp = now_iso()
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO messages(run_id,sender_type,sender_name,content,message_type,meta_json,created_at) VALUES(?,?,?,?,?,?,?)",
+                (run_id, sender_type, sender_name, content, message_type, meta_json, stamp),
+            )
+            self.conn.execute("UPDATE runs SET updated_at=? WHERE id=?", (stamp, run_id))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def get_messages(self, run_id, after=0):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE run_id=? AND id>? ORDER BY id", (run_id, after)
+            ).fetchall()
+            return {
+                "messages": [self._msg_dict(r) for r in rows],
+                "next_after": rows[-1]["id"] if rows else after,
+            }
+
+    def next_attempt_no(self, run_id, phase):
+        """Next attempt number for a phase, counted only within the current round (since the last restart)."""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(attempt_no),0)+1 FROM attempts WHERE run_id=? AND phase=? "
+                "AND id > COALESCE((SELECT round_started_attempt FROM runs WHERE id=?), 0)",
+                (run_id, phase, run_id),
+            ).fetchone()
+            return int(row[0])
+
+    def latest_attempt_id(self, run_id):
+        with self.lock:
+            row = self.conn.execute("SELECT COALESCE(MAX(id),0) FROM attempts WHERE run_id=?", (run_id,)).fetchone()
+            return int(row[0])
+
+    def create_attempt(self, run_id, phase, owner_id, attempt_no, input_ref="", provider_name="", model_name=""):
+        stamp = now_iso()
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO attempts(run_id,phase,owner_id,attempt_no,status,input_ref,provider_name,model_name,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (run_id, phase, owner_id, attempt_no, "running", input_ref, provider_name, model_name, stamp),
+            )
+            attempt_id = cur.lastrowid
+            self.conn.execute(
+                "UPDATE runs SET current_attempt=?, updated_at=? WHERE id=?",
+                (attempt_id, stamp, run_id),
+            )
+            self.conn.commit()
+            return attempt_id
+
+    def finish_attempt(self, attempt_id, status, error_type=None, result_ref="", tokens=0, duration_ms=0, usage=None):
+        usage_json = json.dumps(usage or {}, ensure_ascii=False)
+        with self.lock:
+            self.conn.execute(
+                "UPDATE attempts SET status=?,error_type=?,result_ref=?,tokens=?,duration_ms=?,usage_json=?,finished_at=? WHERE id=?",
+                (status, error_type, result_ref, int(tokens or 0), int(duration_ms or 0), usage_json, now_iso(), attempt_id),
+            )
+            self.conn.commit()
+
+    def commit_stage_result(
+        self,
+        run_id,
+        attempt_id,
+        sender_name,
+        content,
+        message_type="stage_result",
+        run_updates=None,
+        meta=None,
+        tokens=0,
+        duration_ms=0,
+        usage=None,
+    ):
+        """Atomically record attempt completion, output message, token stats, and next run state."""
+        stamp = now_iso()
+        allowed = {"phase", "status", "current_attempt", "last_error", "pending_question", "resume_phase"}
+        updates = {k: v for k, v in (run_updates or {}).items() if k in allowed}
+        updates["updated_at"] = stamp
+        tok = int(tokens or 0)
+        dur = int(duration_ms or 0)
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        usage_json = json.dumps(usage or {}, ensure_ascii=False)
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT status, current_attempt, total_tokens FROM runs WHERE id=?", (run_id,)
+            ).fetchone()
+            if not row or row["status"] == "stopped" or (row["current_attempt"] and row["current_attempt"] != attempt_id):
+                self.conn.execute(
+                    "UPDATE attempts SET status='stopped', error_type='stopped', duration_ms=?, finished_at=? WHERE id=?",
+                    (dur, stamp, attempt_id),
+                )
+                self.conn.commit()
+                return False
+            self.conn.execute(
+                "UPDATE attempts SET status='success', result_ref=?, tokens=?, duration_ms=?, usage_json=?, finished_at=? WHERE id=?",
+                (content, tok, dur, usage_json, stamp, attempt_id),
+            )
+            self.conn.execute(
+                "INSERT INTO messages(run_id,sender_type,sender_name,content,message_type,meta_json,created_at) VALUES(?,?,?,?,?,?,?)",
+                (run_id, "model", sender_name, content, message_type, meta_json, stamp),
+            )
+            updates["total_tokens"] = int(row["total_tokens"] or 0) + tok
+            assignments = ", ".join(f"{k}=?" for k in updates)
+            self.conn.execute(f"UPDATE runs SET {assignments} WHERE id=?", (*updates.values(), run_id))
+            self.conn.commit()
+            return True
+
+    def usage_summary(self):
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT
+                  COALESCE(NULLIF(provider_name, ''), '模拟模型') AS provider_name,
+                  COALESCE(NULLIF(model_name, ''), 'simulated') AS model_name,
+                  COUNT(*) AS calls,
+                  SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS ok_calls,
+                  COALESCE(SUM(tokens), 0) AS total_tokens,
+                  MAX(finished_at) AS last_used
+                FROM attempts
+                GROUP BY provider_name, model_name
+                ORDER BY total_tokens DESC, calls DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---- Provider profiles ----
+
+    def list_providers(self, include_secrets=False):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM providers ORDER BY is_default DESC, updated_at DESC, id DESC"
+            ).fetchall()
+            return [self._provider_dict(r, include_secrets=include_secrets) for r in rows]
+
+    def get_provider(self, provider_id, include_secrets=False):
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone()
+            return self._provider_dict(row, include_secrets=include_secrets)
+
+    def get_default_provider(self, include_secrets=False):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM providers ORDER BY is_default DESC, updated_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+            return self._provider_dict(row, include_secrets=include_secrets)
+
+    def save_provider(self, data):
+        name = str(data.get("name", "")).strip()
+        preset = str(data.get("preset", "custom")).strip() or "custom"
+        kind = str(data.get("kind") or "").strip()
+        if not kind:
+            kind = preset if preset in ("codex_cli", "gemini_cli") else "http"
+        base_url = str(data.get("base_url", "")).strip()
+        default_model = str(data.get("default_model", "")).strip()
+        if kind in ("codex_cli", "gemini_cli"):
+            base_url = base_url or f"cli://{kind}"
+            default_model = default_model or "auto"
+        raw_models = data.get("models")
+        if isinstance(raw_models, list):
+            models = [str(m).strip() for m in raw_models if str(m).strip()]
+        else:
+            models = []
+        if default_model and default_model not in models:
+            models.insert(0, default_model)
+        if not name:
+            raise ValueError("请填写配置名称")
+        if kind == "http" and not base_url:
+            raise ValueError("请填写接口地址（Base URL）")
+        if kind == "http" and not default_model:
+            raise ValueError("请填写默认模型名称")
+
+        provider_id = data.get("id")
+        api_key = "" if kind in ("codex_cli", "gemini_cli") else data.get("api_key")
+        is_default = bool(data.get("is_default", False))
+        stamp = now_iso()
+
+        with self.lock:
+            existing_count = self.conn.execute("SELECT COUNT(*) FROM providers").fetchone()[0]
+            if existing_count == 0:
+                is_default = True
+
+            if provider_id:
+                existing = self.conn.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone()
+                if not existing:
+                    raise KeyError(provider_id)
+                if kind in ("codex_cli", "gemini_cli"):
+                    final_key = ""
+                else:
+                    final_key = (
+                        existing["api_key"]
+                        if (api_key is None or str(api_key).strip() == "")
+                        else str(api_key).strip()
+                    )
+                    if data.get("clear_api_key"):
+                        final_key = ""
+                if is_default:
+                    self.conn.execute("UPDATE providers SET is_default=0")
+                self.conn.execute(
+                    "UPDATE providers SET name=?, kind=?, preset=?, base_url=?, api_key=?, default_model=?, models_json=?, is_default=?, updated_at=? WHERE id=?",
+                    (
+                        name,
+                        kind,
+                        preset,
+                        base_url,
+                        final_key,
+                        default_model,
+                        json.dumps(models, ensure_ascii=False),
+                        1 if is_default else int(existing["is_default"]),
+                        stamp,
+                        provider_id,
+                    ),
+                )
+                saved_id = int(provider_id)
+            else:
+                if is_default:
+                    self.conn.execute("UPDATE providers SET is_default=0")
+                cur = self.conn.execute(
+                    "INSERT INTO providers(name, kind, preset, base_url, api_key, default_model, models_json, is_default, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        name,
+                        kind,
+                        preset,
+                        base_url,
+                        str(api_key or "").strip(),
+                        default_model,
+                        json.dumps(models, ensure_ascii=False),
+                        1 if is_default else 0,
+                        stamp,
+                        stamp,
+                    ),
+                )
+                saved_id = cur.lastrowid
+
+            has_default = self.conn.execute("SELECT COUNT(*) FROM providers WHERE is_default=1").fetchone()[0]
+            if not has_default:
+                self.conn.execute("UPDATE providers SET is_default=1 WHERE id=?", (saved_id,))
+            self.conn.commit()
+            return self.get_provider(saved_id, include_secrets=False)
+
+    def delete_provider(self, provider_id):
+        with self.lock:
+            cur = self.conn.execute("DELETE FROM providers WHERE id=?", (provider_id,))
+            if cur.rowcount > 0:
+                has_default = self.conn.execute("SELECT COUNT(*) FROM providers WHERE is_default=1").fetchone()[0]
+                if not has_default:
+                    row = self.conn.execute("SELECT id FROM providers ORDER BY updated_at DESC LIMIT 1").fetchone()
+                    if row:
+                        self.conn.execute("UPDATE providers SET is_default=1 WHERE id=?", (row["id"],))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    # ---- App config ----
+
+    def get_config(self, key, default=None):
+        with self.lock:
+            row = self.conn.execute("SELECT value_json FROM app_config WHERE key=?", (key,)).fetchone()
+            if not row:
+                return default
+            return json.loads(row["value_json"])
+
+    def set_config(self, key, value):
+        stamp = now_iso()
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO app_config(key, value_json, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (key, json.dumps(value, ensure_ascii=False), stamp),
+            )
+            self.conn.commit()
+            return value
+
+    def close(self):
+        with self.lock:
+            self.conn.close()
+
+    def recover_interrupted(self):
+        """Mark work that was active when the process stopped as retryable failures."""
+        with self.lock:
+            stamp = now_iso()
+            self.conn.execute(
+                "UPDATE attempts SET status='failed', error_type='interrupted', finished_at=? WHERE status='running'",
+                (stamp,),
+            )
+            self.conn.execute(
+                "UPDATE runs SET status='failed', last_error='程序曾关闭或重启，可点击“继续/重试”从中断阶段恢复', updated_at=? WHERE status='running'",
+                (stamp,),
+            )
+            self.conn.commit()

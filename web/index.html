@@ -1,0 +1,1077 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>工作台许愿版</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<!-- 无边框窗口边缘缩放热区 -->
+<div class="win-edge win-edge-t" data-win-resize="top"></div>
+<div class="win-edge win-edge-b" data-win-resize="bottom"></div>
+<div class="win-edge win-edge-l" data-win-resize="left"></div>
+<div class="win-edge win-edge-r" data-win-resize="right"></div>
+<div class="win-edge win-edge-tl" data-win-resize="top-left"></div>
+<div class="win-edge win-edge-tr" data-win-resize="top-right"></div>
+<div class="win-edge win-edge-bl" data-win-resize="bottom-left"></div>
+<div class="win-edge win-edge-br" data-win-resize="bottom-right"></div>
+
+<div class="app" id="app-shell">
+  <!-- 极简左侧边栏 -->
+  <aside class="sidebar" id="sidebar">
+    <div class="win-titlebar-left" data-win-drag>
+      <button id="toggle-sidebar-btn" class="win-bar-btn" type="button" title="折叠 / 展开侧边栏">◫</button>
+    </div>
+
+    <div class="sidebar-brand">
+      <span class="brand-mark" aria-hidden="true">✦</span>
+      <span class="brand-name">工作台</span>
+      <span class="brand-badge">许愿版</span>
+    </div>
+
+    <div class="sidebar-new-wrap">
+      <button id="new-run" class="new-chat-btn" type="button">
+        <span class="plus-circle">＋</span>
+        <span>新会话</span>
+      </button>
+      <button id="open-cmd-palette" class="cmd-k-trigger" type="button" title="全局搜索会话、文件与快捷命令 (Ctrl+K)">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7.2" cy="7.2" r="4.5" stroke="currentColor" stroke-width="1.3"/>
+          <path d="m10.7 10.7 2.8 2.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+        </svg>
+        <kbd>Ctrl K</kbd>
+      </button>
+    </div>
+
+    <div class="sidebar-scroll">
+      <div class="sidebar-list-head">
+        <span>工作区</span>
+        <div class="sidebar-list-tools">
+          <button id="toggle-archived" class="icon-btn-sm" type="button" title="显示 / 隐藏已归档会话">📦</button>
+          <button id="refresh" class="icon-btn-sm" type="button" title="刷新">↻</button>
+          <button id="add-project-btn" class="icon-btn-sm" type="button" title="新建 / 添加项目文件夹">＋</button>
+          <button id="open-create-adv" class="icon-btn-sm" type="button" title="高级新建（自定义多角色分工）">⊞</button>
+        </div>
+      </div>
+      <div id="project-tree" class="project-tree"></div>
+
+      <div id="recent-section" class="sidebar-recent-section">
+        <div class="sidebar-list-head sidebar-recent-head">
+          <span>其他会话</span>
+        </div>
+        <div id="run-list" class="run-list"></div>
+      </div>
+    </div>
+
+    <div id="resizer-quotas" class="resizer-h" title="上下拖动调整「用量与余额」高度，双击恢复默认"></div>
+
+    <!-- 用量与余额监控面板 -->
+    <div id="sidebar-quotas" class="sidebar-quotas">
+      <div class="quotas-head">
+        <span>用量与余额</span>
+        <button id="refresh-quotas" class="quota-refresh-btn" type="button">刷新</button>
+      </div>
+      <div id="quota-list" class="quota-list">
+        <div class="quota-empty">正在读取额度…</div>
+      </div>
+    </div>
+
+    <!-- 极简底部栏 -->
+    <div class="sidebar-bottom">
+      <button id="open-extensions" class="sidebar-ext-btn" type="button" title="查看与管理跨引擎插件、MCP 和共享技能">
+        <span class="sidebar-ext-left">
+          <svg class="ext-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.25"/>
+            <rect x="9" y="2.2" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.25"/>
+            <rect x="2.2" y="9" width="4.8" height="4.8" rx="1.2" stroke="currentColor" stroke-width="1.25"/>
+            <path d="M11.4 9v4.8M9 11.4h4.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+          </svg>
+          <span>插件、MCP 与技能</span>
+        </span>
+        <span id="sidebar-ext-badge" class="sidebar-ext-badge" hidden></span>
+      </button>
+      <button id="open-settings" class="sidebar-user-btn" type="button">
+        <span id="sidebar-status-dot" class="status-dot"></span>
+        <span class="sidebar-user-info">
+          <strong id="sidebar-provider-name">模型与订阅设置</strong>
+          <small id="sidebar-provider-sub">点击管理订阅与 API</small>
+        </span>
+        <span class="gear-icon" aria-hidden="true">⚙</span>
+      </button>
+    </div>
+  </aside>
+
+  <div id="resizer-sidebar" class="resizer-v" title="左右拖动调整侧边栏宽度，双击恢复默认"></div>
+
+  <!-- 右侧主区域 -->
+  <main class="workspace">
+    <!-- 无边框沉浸式顶部控制条（可拖拽移动，双击最大化） -->
+    <div class="win-titlebar-right" data-win-drag>
+      <div class="win-bar-left-slot">
+        <button id="expand-sidebar-btn" class="win-bar-btn" type="button" title="展开侧边栏" hidden>◫</button>
+      </div>
+      <div class="win-bar-right-slot">
+        <button id="toggle-sidepanel-btn" class="win-bar-btn" type="button" title="打开 / 收起侧面板" aria-label="侧面板">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.8" y="2.4" width="12.4" height="11.2" rx="2.2" stroke="currentColor" stroke-width="1.3"/>
+            <path d="M10.2 2.6v10.8" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+        </button>
+        <div id="win-controls" class="win-controls">
+          <button id="win-min" class="win-ctrl-btn" type="button" title="最小化" aria-label="最小化">─</button>
+          <button id="win-max" class="win-ctrl-btn" type="button" title="最大化 / 还原" aria-label="最大化">□</button>
+          <button id="win-close" class="win-ctrl-btn win-ctrl-close" type="button" title="关闭" aria-label="关闭">✕</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 主面板 + 可拖动交换/全屏的侧面板容器 -->
+    <div id="workspace-split" class="workspace-split">
+      <div id="main-pane" class="main-pane">
+    <!-- 极简居中主页面（未选任务 / 新会话） -->
+    <section id="home-view" class="home-view">
+      <div id="home-center" class="home-center">
+        <div class="home-hero">
+          <span class="hero-mark" aria-hidden="true">✦</span>
+          <h2>工作台</h2>
+          <span class="hero-pill">许愿版</span>
+        </div>
+
+        <div class="home-bar-above">
+          <div class="home-bar-left">
+            <label class="home-project-wrap pill-ghost" title="选择当前工作区项目">
+              <svg class="bar-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.2 4.2A1.4 1.4 0 0 1 3.6 2.8h2.6l1.3 1.4h4.9a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V4.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+              </svg>
+              <span id="home-project-label" class="home-project-label">默认目录</span>
+              <span class="bar-chev" aria-hidden="true">⌄</span>
+              <select id="home-project-select" class="home-project-select" aria-label="选择当前工作区项目"></select>
+            </label>
+            <button type="button" id="home-files-btn" class="pill-ghost" title="浏览并引用当前项目工作区文件">
+              <svg class="bar-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4 2.4h5l3 3v8.2a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+                <path d="M9 2.4v3h3" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+              </svg>
+              <span>文件</span>
+            </button>
+            <div class="pill-toggle" role="radiogroup" aria-label="工作模式">
+              <button type="button" class="pill-opt active" data-home-mode="direct">
+                <svg class="bar-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 4.2A1.7 1.7 0 0 1 4.2 2.5h7.6a1.7 1.7 0 0 1 1.7 1.7v5.6a1.7 1.7 0 0 1-1.7 1.7H6.6L3.6 13.8v-2.3h-.1a1 1 0 0 1-1-1V4.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+                </svg>
+                <span>直接对话</span>
+              </button>
+              <button type="button" class="pill-opt" data-home-mode="collaboration">
+                <svg class="bar-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="5.5" cy="5.5" r="2.1" stroke="currentColor" stroke-width="1.25"/>
+                  <circle cx="10.8" cy="6.2" r="1.7" stroke="currentColor" stroke-width="1.25"/>
+                  <path d="M2.2 12.6c.4-1.9 1.7-3 3.3-3s2.9 1.1 3.3 3M9.5 12.6c.3-1.4 1.2-2.2 2.4-2.2 1 0 1.8.7 2.1 2.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+                </svg>
+                <span>四角色协作</span>
+              </button>
+            </div>
+          </div>
+          <button type="button" id="home-advanced-btn" class="pill-ghost" title="自定义成员分工与验收条件">
+            <svg class="bar-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.25"/>
+              <path d="M8 2.2v1.4M8 12.4v1.4M2.2 8h1.4M12.4 8h1.4M3.9 3.9l1 1M11.1 11.1l1 1M12.1 3.9l-1 1M4.9 11.1l-1 1" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+            </svg>
+            <span>详细配置</span>
+          </button>
+        </div>
+
+        <!-- 居中圆角浮动输入盒 -->
+        <form id="home-composer" class="float-composer home-float-composer">
+          <div id="home-attach-chips" class="attach-chips" hidden></div>
+          <textarea id="home-input" rows="3" placeholder="描述你想要完成的内容或直接提问，支持 Ctrl+V 粘贴或拖入图片/文件…"></textarea>
+          <div class="composer-toolbar">
+            <div class="toolbar-left">
+              <input id="home-attach-input" type="file" multiple hidden>
+              <button type="button" id="home-attach-btn" class="circle-btn" title="添加图片或文件（也支持直接粘贴 / 拖入）">＋</button>
+              <button type="button" id="home-perm-trigger" class="perm-trigger" title="切换 AI 文件与命令权限（仅可查看 / 工作区内修改 / 完全权限）">
+                <span class="perm-trigger-ico" data-perm-ico></span>
+                <span class="perm-trigger-label" data-perm-label>仅可查看</span>
+                <span class="chev">⌄</span>
+              </button>
+            </div>
+            <div class="toolbar-right">
+              <div id="home-collab-triggers" class="collab-toolbar-triggers" hidden>
+                <button type="button" id="home-stages-trigger" class="model-trigger compact-trigger" title="点击展开四阶段分工与执行难度分流配置">
+                  <span>四阶段分工</span>
+                  <span id="home-route-mini-state" class="route-mini-dot" title="已开启按难度分流"></span>
+                  <span class="chev">⌄</span>
+                </button>
+              </div>
+              <button type="button" id="home-model-trigger" class="model-trigger" title="点击切换模型与思考强度">
+                <span id="home-model-label">加载模型…</span>
+                <span class="chev">⌄</span>
+              </button>
+              <button type="submit" id="home-send-btn" class="send-circle-btn" title="发送并开始">↑</button>
+            </div>
+          </div>
+          <div id="resizer-home-height" class="edge-resizer-b" title="上下拖动调整输入框高度，双击恢复默认"></div>
+          <div id="resizer-home-width" class="edge-resizer-r" title="左右拖动调整输入框宽度，双击恢复默认"></div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 对话与任务详情视图 -->
+    <section id="detail-view" class="detail-view" hidden>
+      <header class="detail-header">
+        <div class="detail-head-main">
+          <div class="title-line">
+            <h2 id="run-title"></h2>
+            <span id="status" class="status-pill"></span>
+            <span id="header-stats" class="header-stats"></span>
+          </div>
+          <div class="detail-controls">
+            <button id="btn-primary-action" class="btn btn-primary btn-sm" type="button">继续</button>
+            <button id="btn-restart" class="btn btn-ghost btn-sm" type="button" title="作废当前进度，从协调阶段重新开始整个四阶段流程" hidden>从头重做</button>
+            <button id="btn-files" class="btn btn-ghost btn-sm" type="button">文件</button>
+            <button id="btn-members" class="btn btn-ghost btn-sm" type="button">成员</button>
+            <button id="btn-report" class="btn btn-ghost btn-sm" type="button">报告</button>
+            <button id="btn-workspace" class="btn btn-ghost btn-sm" type="button">目录</button>
+            <button id="btn-delete" class="btn btn-ghost btn-sm btn-danger-hover" type="button">删除</button>
+          </div>
+        </div>
+        <div id="member-pills" class="member-pills" hidden></div>
+      </header>
+
+      <!-- 错误横幅 -->
+      <div id="error-banner" class="banner banner-error" hidden>
+        <div class="banner-body">
+          <strong>执行遇到问题</strong>
+          <div id="error-text"></div>
+        </div>
+        <div class="banner-actions">
+          <button id="error-retry" class="btn btn-outline btn-sm" type="button">重试</button>
+          <button id="error-settings" class="btn btn-outline btn-sm" type="button">检查设置</button>
+        </div>
+      </div>
+
+      <!-- 待确认横幅 -->
+      <div id="question" class="banner banner-warn" hidden>
+        <div class="banner-body">
+          <strong>需要你确认后再继续：</strong>
+          <div id="question-text"></div>
+        </div>
+      </div>
+
+      <!-- 消息流 + 左侧极简视窗导航条（悬停展开、可拉伸大小） -->
+      <div class="messages-stage">
+        <div id="timeline-rail" class="timeline-rail" hidden aria-label="对话视窗导航"></div>
+        <div id="timeline-popover" class="timeline-popover" hidden>
+          <div id="tl-all-view" class="tl-all-view">
+            <div class="tl-head">
+              <div class="tl-head-info">
+                <div id="tl-date-range" class="tl-date-range"></div>
+                <div id="tl-turn-count" class="tl-turn-count"></div>
+              </div>
+              <button type="button" id="tl-pin-btn" class="tl-pin-btn" title="固定视窗（滚动对话时不自动收起）">📌</button>
+            </div>
+            <div id="tl-list" class="tl-list"></div>
+          </div>
+          <div id="tl-single-view" class="tl-single-view" hidden>
+            <div id="tl-single-prompt" class="tl-single-prompt"></div>
+            <div id="tl-single-reply" class="tl-single-reply"></div>
+            <div class="tl-single-foot">
+              <span id="tl-single-idx"></span>
+              <span id="tl-single-time"></span>
+            </div>
+          </div>
+          <div class="tl-resize-e" data-tl-resize="e" title="拖动调整视窗宽度"></div>
+          <div class="tl-resize-s" data-tl-resize="s" title="拖动调整视窗高度"></div>
+          <div class="tl-resize-se" data-tl-resize="se" title="拖动自由拉伸视窗大小，双击恢复默认"></div>
+        </div>
+        <div id="messages-scroll" class="messages-scroll">
+          <div id="messages" class="messages"></div>
+          <div id="thinking-line" class="thinking-line" hidden>
+            <span class="spinner"></span>
+            <span id="thinking-text">AI 正在思考…</span>
+          </div>
+        </div>
+        <button type="button" id="scroll-bottom-btn" class="scroll-bottom-btn" hidden aria-label="回到底部" title="滚动到最新消息">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 3.2v9.2M4.2 8.8 8 12.6l3.8-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>回到底部</span>
+        </button>
+      </div>
+
+      <!-- 底部浮动输入盒 -->
+      <div id="resizer-composer" class="resizer-h resizer-composer" title="上下拖动调整底部输入框高度，双击恢复默认"></div>
+      <div class="detail-composer-wrap">
+        <!-- 排队等待列表（有排队消息时自动显示） -->
+        <div id="queued-panel" class="queued-panel" hidden>
+          <div class="queued-head">
+            <span id="queued-title" class="queued-title">排队等待</span>
+            <div class="queued-head-actions">
+              <button type="button" id="queued-flush-btn" class="queued-mini-btn" hidden>立即发下一条</button>
+              <button type="button" id="queued-clear-btn" class="queued-mini-btn">清空</button>
+            </div>
+          </div>
+          <div id="queued-list" class="queued-list"></div>
+        </div>
+        <form id="message-form" class="float-composer float-composer-compact">
+          <div id="attach-chips" class="attach-chips" hidden></div>
+          <textarea id="message" rows="2" placeholder="继续追问，支持 Ctrl+V 粘贴或拖入图片/文件…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <div class="composer-toolbar">
+            <div class="toolbar-left">
+              <input id="attach-input" type="file" multiple hidden>
+              <button type="button" id="attach-btn" class="circle-btn" title="添加图片或文件（也支持直接粘贴 / 拖入）">＋</button>
+              <button type="button" id="detail-perm-trigger" class="perm-trigger" title="切换 AI 文件与命令权限（仅可查看 / 工作区内修改 / 完全权限）">
+                <span class="perm-trigger-ico" data-perm-ico></span>
+                <span class="perm-trigger-label" data-perm-label>仅可查看</span>
+                <span class="chev">⌄</span>
+              </button>
+              <button type="button" id="detail-model-trigger" class="model-trigger" title="点击随时切换模型与思考强度">
+                <span id="detail-model-label">切换模型</span>
+                <span class="chev">⌄</span>
+              </button>
+              <span id="run-meta" class="mode-hint"></span>
+            </div>
+            <div class="toolbar-right">
+              <button type="button" id="send-mode-btn" class="send-mode-btn" title="点击切换发送方式：排队等待 / 直接发送">
+                <span class="send-mode-dot" aria-hidden="true"></span>
+                <span id="send-mode-label">排队等待</span>
+              </button>
+              <button type="submit" id="send-now-btn" class="send-circle-btn" title="发送消息（Enter）">↑</button>
+            </div>
+          </div>
+        </form>
+        <!-- 底部极简状态条（点击查看：会话统计 / Token 用量 / 上下文） -->
+        <div id="session-stats-bar" class="session-stats-bar">
+          <button type="button" id="stat-btn-session" class="stat-pill" data-stat-tab="session" title="点击查看会话统计">
+            <svg class="stat-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 11.5a6 6 0 1 1 11 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+              <path d="M8 9.2 10.6 6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+              <circle cx="8" cy="9.5" r="1.1" fill="currentColor"/>
+            </svg>
+            <span id="stat-session-text">0 轮 0 步</span>
+          </button>
+          <button type="button" id="stat-btn-tokens" class="stat-pill" data-stat-tab="tokens" title="点击查看 Token 用量">
+            <svg class="stat-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <ellipse cx="8" cy="4" rx="4.8" ry="1.8" stroke="currentColor" stroke-width="1.25"/>
+              <path d="M3.2 4v4c0 1 2.15 1.8 4.8 1.8s4.8-.8 4.8-1.8V4" stroke="currentColor" stroke-width="1.25"/>
+              <path d="M3.2 8v3.8c0 1 2.15 1.8 4.8 1.8s4.8-.8 4.8-1.8V8" stroke="currentColor" stroke-width="1.25"/>
+            </svg>
+            <span id="stat-tokens-text">0 tok</span>
+          </button>
+          <button type="button" id="stat-btn-context" class="stat-pill" data-stat-tab="context" title="点击查看上下文已用">
+            <svg class="stat-ring-svg" viewBox="0 0 16 16" aria-hidden="true">
+              <circle class="stat-ring-bg" cx="8" cy="8" r="5.5" fill="none" stroke-width="1.7"/>
+              <circle id="stat-ctx-ring" class="stat-ring-fg" cx="8" cy="8" r="5.5" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-dasharray="34.56" stroke-dashoffset="34.56" transform="rotate(-90 8 8)"/>
+            </svg>
+            <span id="stat-context-text">0%</span>
+          </button>
+        </div>
+      </div>
+    </section>
+      </div><!-- /#main-pane -->
+
+      <div id="resizer-sidepanel" class="resizer-v resizer-sidepanel" title="左右拖动调整侧面板宽度，双击恢复默认"></div>
+
+      <!-- 侧面板（支持工作区文件 / 任务报告 / 便签，可拖动与主面板交换位置及一键全屏） -->
+      <aside id="side-panel" class="side-panel" aria-label="侧面板">
+        <div id="sp-drag-head" class="side-panel-head" title="按住拖动到另一侧可与主面板交换位置">
+          <div class="sp-tabs" role="tablist">
+            <span class="sp-grip" aria-hidden="true">⋮⋮</span>
+            <button type="button" class="sp-tab active" data-sp-tab="files">文件</button>
+            <button type="button" class="sp-tab" data-sp-tab="diff">变更</button>
+            <button type="button" class="sp-tab" data-sp-tab="memory">记忆</button>
+            <button type="button" class="sp-tab" data-sp-tab="report">报告</button>
+            <button type="button" class="sp-tab" data-sp-tab="notes">便签</button>
+          </div>
+          <div class="sp-head-tools">
+            <button type="button" id="sp-swap-btn" class="sp-tool-btn" title="与主面板交换左右位置（也可拖动标题栏交换）">⇄</button>
+            <button type="button" id="sp-fullscreen-btn" class="sp-tool-btn" title="侧面板全屏 / 退出全屏">⛶</button>
+            <button type="button" id="sp-close-btn" class="sp-tool-btn" title="收起侧面板">✕</button>
+          </div>
+        </div>
+
+        <!-- 侧面板 Tab 1: 工作区文件 -->
+        <div id="sp-pane-files" class="sp-pane">
+          <div class="sp-subbar">
+            <button type="button" id="sp-files-up" class="sp-mini-btn" title="返回上一级">↑</button>
+            <span id="sp-files-crumb" class="sp-crumb">/</span>
+            <button type="button" id="sp-files-refresh" class="sp-mini-btn" title="刷新目录">↻</button>
+            <button type="button" id="sp-files-open" class="sp-mini-btn" title="在资源管理器中打开">🗂</button>
+          </div>
+          <div class="sp-files-body">
+            <div id="sp-files-list" class="sp-files-list"></div>
+            <div id="sp-file-preview" class="sp-file-preview" hidden>
+              <div class="sp-preview-head">
+                <span id="sp-preview-name" class="sp-preview-name"></span>
+                <div class="sp-preview-acts">
+                  <button type="button" id="sp-preview-attach" class="sp-mini-btn is-accent">＋ 引用到对话</button>
+                  <button type="button" id="sp-preview-close" class="sp-mini-btn" title="关闭预览">✕</button>
+                </div>
+              </div>
+              <pre id="sp-preview-code" class="sp-preview-code"></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- 侧面板 Tab 2: Git 变更 Diff 与隐藏检查点一键回滚 -->
+        <div id="sp-pane-diff" class="sp-pane" hidden>
+          <div class="sp-subbar sp-diff-subbar">
+            <select id="sp-diff-select" class="sp-diff-select" title="切换查看当前变更或历史隐藏检查点"></select>
+            <button type="button" id="sp-diff-capture" class="sp-mini-btn" title="保存当前工作区为隐藏检查点（不污染 Git 历史）">快照</button>
+            <button type="button" id="sp-diff-restore" class="sp-mini-btn is-warn" title="一键回滚工作区到所选检查点（回滚前会自动备份）" hidden>回滚</button>
+            <button type="button" id="sp-diff-refresh" class="sp-mini-btn" title="刷新变更">↻</button>
+          </div>
+          <div id="sp-diff-summary" class="sp-diff-summary"></div>
+          <div id="sp-diff-body" class="sp-diff-body"></div>
+          <div id="sp-diff-comments-bar" class="sp-diff-comments-bar" hidden>
+            <div class="sp-diff-comments-head">
+              <span id="sp-diff-comments-title">行内批注 (0)</span>
+              <div class="sp-diff-comments-acts">
+                <button type="button" id="sp-diff-comments-clear" class="sp-mini-btn">清空</button>
+                <button type="button" id="sp-diff-comments-send" class="sp-mini-btn is-accent">汇总发给 AI 修改</button>
+              </div>
+            </div>
+            <div id="sp-diff-comments-list" class="sp-diff-comments-list"></div>
+          </div>
+        </div>
+
+        <!-- 侧面板 Tab 3: 项目级 Markdown 记忆 (MEMORY.md) -->
+        <div id="sp-pane-memory" class="sp-pane" hidden>
+          <div class="sp-subbar sp-mem-subbar">
+            <span id="sp-mem-path" class="sp-crumb" title="当前项目记忆文件路径">MEMORY.md</span>
+            <span id="sp-mem-tokens" class="sp-mem-tok">0 tok</span>
+            <button type="button" id="sp-mem-toggle" class="ext-switch is-on sp-mem-switch" role="switch" aria-checked="true" title="开关：是否自动注入到本项目的 AI 上下文"></button>
+            <button type="button" id="sp-mem-tpl" class="sp-mini-btn" title="填充推荐的 MEMORY.md 模板">模板</button>
+            <button type="button" id="sp-mem-save" class="sp-mini-btn is-accent" title="保存到工作区 MEMORY.md (Ctrl+S)">保存</button>
+          </div>
+          <textarea id="sp-mem-area" class="sp-notes-area sp-mem-area" placeholder="在这里维护本项目的持久记忆（背景、技术栈、代码规范、术语表、禁忌事项）…&#10;保存后会写入工作区根目录 MEMORY.md 并自动注入对话上下文。"></textarea>
+        </div>
+
+        <!-- 侧面板 Tab 4: 任务成果报告 -->
+        <div id="sp-pane-report" class="sp-pane" hidden>
+          <div class="sp-subbar">
+            <span id="sp-report-meta" class="sp-crumb">当前会话成果</span>
+            <button type="button" id="sp-report-copy" class="sp-mini-btn">复制</button>
+            <button type="button" id="sp-report-export" class="sp-mini-btn">导出 .md</button>
+          </div>
+          <div id="sp-report-body" class="sp-report-body msg-body"></div>
+        </div>
+
+        <!-- 侧面板 Tab 3: 随手便签 -->
+        <div id="sp-pane-notes" class="sp-pane" hidden>
+          <div class="sp-subbar">
+            <span class="sp-crumb">自动保存在本机，可对照会话记录灵感</span>
+            <button type="button" id="sp-notes-send" class="sp-mini-btn is-accent">填入输入框</button>
+          </div>
+          <textarea id="sp-notes-area" class="sp-notes-area" placeholder="在这里随手记录提示词草稿、待办事项或摘录内容…"></textarea>
+        </div>
+      </aside>
+
+      <!-- 拖动交换位置时的半透明落点提示层 -->
+      <div id="swap-drop-overlay" class="swap-drop-overlay" hidden>
+        <span id="swap-drop-text">松开鼠标，交换主面板与侧面板位置</span>
+      </div>
+    </div><!-- /#workspace-split -->
+  </main>
+</div>
+
+<!-- 高级新建任务弹窗 -->
+<dialog id="create-dialog" class="modal">
+  <form id="create-form" class="modal-form">
+    <div class="modal-header">
+      <h2>高级新建任务</h2>
+      <button type="button" class="icon-btn" data-close="create-dialog" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="field">
+        <label class="field-label">协作方式</label>
+        <div class="mode-cards">
+          <label class="mode-card">
+            <input type="radio" name="mode" value="collaboration" checked>
+            <div class="mode-card-box">
+              <strong>🤝 多角色协作</strong>
+              <span>协调拆解 → 执行撰写 → 复核把关 → 汇总汇报</span>
+            </div>
+          </label>
+          <label class="mode-card">
+            <input type="radio" name="mode" value="direct">
+            <div class="mode-card-box">
+              <strong>💬 直接对话</strong>
+              <span>单助手直接问答与多轮追问</span>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="create-title">任务标题</label>
+        <input id="create-title" name="title" required placeholder="例如：制定本周产品推进方案">
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="create-goal">任务目标 / 详细要求</label>
+        <textarea id="create-goal" name="goal" rows="3" required placeholder="详细描述你想让 AI 完成的内容…"></textarea>
+      </div>
+
+      <div class="field" id="acceptance-field">
+        <label class="field-label" for="create-acceptance">验收条件 <span class="muted">（可选）</span></label>
+        <textarea id="create-acceptance" name="acceptance" rows="2" placeholder="例如：条理清晰、含 Markdown 表格与具体步骤"></textarea>
+      </div>
+
+      <div class="field-grid">
+        <div class="field">
+          <div class="field-label-row">
+            <label class="field-label" for="create-engine">默认模型</label>
+            <button type="button" id="create-go-settings" class="link-btn">+ 添加模型</button>
+          </div>
+          <select id="create-engine" name="engine"></select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="create-workspace">工作区目录 <span class="muted">（可选）</span></label>
+          <input id="create-workspace" name="workspace_dir" placeholder="例如：D:\Projects\my-project">
+        </div>
+      </div>
+
+      <details id="advanced-members" class="advanced-box" open>
+        <summary>分别指定每个成员的服务与模型（可混搭 GPT + Gemini + DeepSeek）</summary>
+        <div id="member-editor" class="member-editor"></div>
+      </details>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="create-autostart" checked>
+        <span>创建后立即开始执行</span>
+      </label>
+    </div>
+
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline" data-close="create-dialog">取消</button>
+      <button type="submit" class="btn btn-primary">创建任务</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 调整成员弹窗 -->
+<dialog id="members-dialog" class="modal">
+  <form id="members-form" class="modal-form">
+    <div class="modal-header">
+      <h2>调整任务成员与工作区</h2>
+      <button type="button" class="icon-btn" data-close="members-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label class="field-label" for="edit-workspace">工作区目录</label>
+        <input id="edit-workspace" placeholder="例如：D:\Projects\my-project">
+      </div>
+      <div class="field">
+        <label class="field-label">成员配置（后续阶段自动使用调整后的模型）</label>
+        <div id="edit-member-editor" class="member-editor"></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline" data-close="members-dialog">取消</button>
+      <button type="submit" class="btn btn-primary">保存调整</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 报告预览弹窗 -->
+<dialog id="report-dialog" class="modal modal-lg">
+  <div class="modal-form">
+    <div class="modal-header">
+      <h2 id="report-title">任务报告</h2>
+      <button type="button" class="icon-btn" data-close="report-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div id="report-body" class="modal-body report-body"></div>
+    <div class="modal-footer">
+      <button type="button" id="report-copy" class="btn btn-outline">复制 Markdown</button>
+      <button type="button" id="report-download" class="btn btn-primary">导出 .md 文件</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 模型与订阅设置弹窗 -->
+<dialog id="settings-dialog" class="modal modal-lg">
+  <div class="modal-form">
+    <div class="modal-header">
+      <h2>模型与订阅设置</h2>
+      <button type="button" class="icon-btn" data-close="settings-dialog" aria-label="关闭">✕</button>
+    </div>
+
+    <div id="settings-layout" class="modal-body settings-layout">
+      <div class="settings-list-pane">
+        <div class="pane-head">
+          <strong>已配置模型</strong>
+          <button type="button" id="add-provider-btn" class="btn btn-outline btn-sm">＋ 新增</button>
+        </div>
+        <div id="provider-list" class="provider-list"></div>
+      </div>
+
+      <div id="resizer-settings" class="resizer-v resizer-settings" title="左右拖动调整设置分栏宽度，双击恢复默认"></div>
+
+      <form id="provider-form" class="settings-editor-pane">
+        <input type="hidden" name="id" id="pf-id">
+        <input type="hidden" name="kind" id="pf-kind" value="codex_cli">
+        <input type="hidden" name="preset" id="pf-preset" value="codex_cli">
+
+        <div class="field">
+          <label class="field-label">接入方式（前两项直接用订阅，后面用 API Key）</label>
+          <div id="preset-chips" class="preset-chips"></div>
+          <div id="preset-hint" class="field-hint"></div>
+        </div>
+
+        <div id="cli-auth-card" class="cli-auth-card" hidden>
+          <div class="cli-auth-info">
+            <strong id="cli-auth-title">订阅登录状态</strong>
+            <div id="cli-auth-detail" class="cli-auth-detail">正在检测…</div>
+          </div>
+          <div class="cli-auth-actions">
+            <button type="button" id="cli-login-btn" class="btn btn-primary btn-sm">🔑 一键登录账号</button>
+            <button type="button" id="cli-refresh-btn" class="btn btn-outline btn-sm">刷新状态</button>
+          </div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field">
+            <label class="field-label" for="pf-name">配置名称</label>
+            <input id="pf-name" name="name" required placeholder="例如：ChatGPT 订阅 (Codex)">
+          </div>
+          <div class="field">
+            <label class="field-label" for="pf-model">默认模型名</label>
+            <input id="pf-model" name="default_model" required placeholder="auto 表示自动用默认模型">
+          </div>
+        </div>
+
+        <div id="model-suggestions" class="model-suggestions"></div>
+
+        <div id="http-only-fields">
+          <div class="field">
+            <label class="field-label" for="pf-url">接口地址（Base URL）</label>
+            <input id="pf-url" name="base_url" placeholder="https://api.deepseek.com/v1">
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label class="field-label" for="pf-key">API Key（仅保存在你本机）</label>
+              <button type="button" id="toggle-key-vis" class="link-btn">显示密钥</button>
+            </div>
+            <input id="pf-key" name="api_key" type="password" autocomplete="off" placeholder="粘贴你的 sk-... 密钥（本地 Ollama 可留空）">
+            <div id="pf-key-status" class="field-hint"></div>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="pf-default" name="is_default" checked>
+          <span>设为默认模型</span>
+        </label>
+
+        <div id="test-result" class="test-result" hidden></div>
+
+        <div class="editor-actions">
+          <button type="button" id="test-provider-btn" class="btn btn-outline">测试连接</button>
+          <button type="submit" id="save-provider-btn" class="btn btn-primary">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</dialog>
+
+<!-- 新建 / 编辑项目弹窗 -->
+<dialog id="project-dialog" class="modal">
+  <form id="project-form" class="modal-form">
+    <div class="modal-header">
+      <h2 id="project-dialog-title">新建 / 添加项目</h2>
+      <button type="button" class="icon-btn" data-close="project-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="proj-id">
+      <div class="field">
+        <label class="field-label" for="proj-path">项目工作区文件夹</label>
+        <div class="path-picker-row">
+          <input id="proj-path" required placeholder="例如：D:\Projects\my-project">
+          <button type="button" id="proj-pick-btn" class="btn btn-outline btn-sm">浏览…</button>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="proj-create-dir">
+          <span>若该路径不存在，自动在硬盘新建空文件夹</span>
+        </label>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label class="field-label" for="proj-name">项目名称</label>
+          <input id="proj-name" required placeholder="留空自动使用文件夹名">
+        </div>
+        <div class="field">
+          <label class="field-label" for="proj-section">所属分区</label>
+          <input id="proj-section" value="默认" placeholder="例如：默认 / 工作 / Mod开发">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline" data-close="project-dialog">取消</button>
+      <button type="submit" class="btn btn-primary">保存项目</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 工作区文件浏览器弹窗 -->
+<dialog id="files-dialog" class="modal modal-lg">
+  <div class="modal-form">
+    <div class="modal-header">
+      <div class="files-head-title">
+        <h2 id="files-title">工作区文件</h2>
+        <span id="files-path" class="files-path-sub"></span>
+      </div>
+      <button type="button" class="icon-btn" data-close="files-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="files-toolbar">
+      <button type="button" id="files-up-btn" class="btn btn-outline btn-sm">↑ 上一级</button>
+      <span id="files-breadcrumb" class="files-breadcrumb">/</span>
+      <button type="button" id="files-open-explorer" class="btn btn-ghost btn-sm">📁 资源管理器打开</button>
+    </div>
+    <div class="modal-body files-layout">
+      <div id="files-list" class="files-list"></div>
+      <div class="files-preview-pane">
+        <div class="files-preview-head">
+          <strong id="preview-filename">点击左侧文件即可预览内容</strong>
+          <button type="button" id="preview-attach-btn" class="btn btn-primary btn-sm" hidden>＋ 引用到对话</button>
+        </div>
+        <pre id="preview-code" class="files-preview-code">选择任意文本或代码文件后，可以在这里直接查看，或点击右上角「引用到对话」发给 AI 分析。</pre>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<!-- 项目 ··· 右键/更多菜单（仿参考图） -->
+<div id="project-menu" class="context-menu" hidden>
+  <button type="button" class="cm-item" data-pm="pin"><span>📌 <span id="pm-pin-text">置顶</span></span><span class="cm-key">P</span></button>
+  <button type="button" class="cm-item" data-pm="edit"><span>⚙ 编辑</span><span class="cm-key">E</span></button>
+  <button type="button" class="cm-item" data-pm="section"><span>☰ 分区</span><span class="cm-key">›</span></button>
+  <button type="button" class="cm-item" data-pm="files"><span>📂 浏览工作区文件</span><span class="cm-key">F</span></button>
+  <button type="button" class="cm-item" data-pm="open"><span>🗂 在资源管理器中打开</span><span class="cm-key">O</span></button>
+  <button type="button" class="cm-item" data-pm="archive"><span>📦 归档聊天</span><span class="cm-key">A</span></button>
+  <div class="cm-divider"></div>
+  <button type="button" class="cm-item cm-danger" data-pm="remove"><span>✕ 移除项目</span></button>
+</div>
+
+<!-- 会话右键菜单（仿参考图：重命名/置顶/未读/项目/分区/分支/分享/复制/新窗口/归档/删除） -->
+<div id="run-menu" class="context-menu run-context-menu" hidden role="menu" aria-label="会话操作菜单">
+  <button type="button" class="cm-item" data-rm="rename">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.2-3 .8.8-3 7.2-7.1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9.6 4.2 11.8 6.4" stroke="currentColor" stroke-width="1.3"/></svg>
+      <span>重命名</span>
+    </span>
+    <span class="cm-key">R</span>
+  </button>
+  <button type="button" class="cm-item" data-rm="pin">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.8 2.4 13.6 6.2 11.8 8l-.6-.6-2.4 2.4.5 2-1.2 1.2-2.2-2.2-2.8 2.8-.7-.7 2.8-2.8L3 7.9l1.2-1.2 2 .5 2.4-2.4-.6-.6 1.8-1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>
+      <span id="rm-pin-text">置顶</span>
+    </span>
+    <span class="cm-key">P</span>
+  </button>
+  <button type="button" class="cm-item" data-rm="unread">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.7" stroke="currentColor" stroke-width="1.3"/></svg>
+      <span id="rm-unread-text">标记为未读</span>
+    </span>
+    <span class="cm-key">U</span>
+  </button>
+  <button type="button" class="cm-item has-sub" data-rm-sub="project">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.2 4.4A1.4 1.4 0 0 1 3.6 3h2.8l1.2 1.4h4.8a1.4 1.4 0 0 1 1.4 1.4v5.8A1.4 1.4 0 0 1 12.4 13H3.6a1.4 1.4 0 0 1-1.4-1.4V4.4Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M6.4 9h3.8m0 0-1.3-1.3M10.2 9l-1.3 1.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>项目</span>
+    </span>
+    <span class="cm-chev">›</span>
+  </button>
+  <button type="button" class="cm-item has-sub" data-rm-sub="section">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.6 4.4h7.8M5.6 8h7.8M5.6 11.6h7.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="3" cy="4.4" r=".85" fill="currentColor"/><circle cx="3" cy="8" r=".85" fill="currentColor"/><circle cx="3" cy="11.6" r=".85" fill="currentColor"/></svg>
+      <span>分区</span>
+    </span>
+    <span class="cm-chev">›</span>
+  </button>
+
+  <div class="cm-sep"></div>
+
+  <button type="button" class="cm-item has-sub" data-rm-sub="branch">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.6 8h4.2l4.8-4.2M6.8 8l4.8 4.2M9.2 3.8h2.6v2.6M9.2 12.2h2.6V9.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>创建聊天分支</span>
+    </span>
+    <span class="cm-chev">›</span>
+  </button>
+
+  <div class="cm-sep"></div>
+
+  <button type="button" class="cm-item" data-rm="share">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.2V2.8m0 0L5.2 5.6M8 2.8l2.8 2.8M3 9.4v2.4a1.4 1.4 0 0 0 1.4 1.4h7.2a1.4 1.4 0 0 0 1.4-1.4V9.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>分享</span>
+    </span>
+  </button>
+  <button type="button" class="cm-item has-sub" data-rm-sub="copy">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.4" y="5.4" width="7.6" height="8" rx="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M10.6 5.4V3.8A1.4 1.4 0 0 0 9.2 2.4H3.8A1.4 1.4 0 0 0 2.4 3.8v5.4a1.4 1.4 0 0 0 1.4 1.4h1.6" stroke="currentColor" stroke-width="1.3"/></svg>
+      <span>复制</span>
+    </span>
+    <span class="cm-chev">›</span>
+  </button>
+
+  <div class="cm-sep"></div>
+
+  <button type="button" class="cm-item" data-rm="newwin">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="3" width="11.6" height="9.2" rx="1.8" stroke="currentColor" stroke-width="1.25"/><path d="M2.2 6h11.6M11 9.6h3.2M12.6 8v3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+      <span>在新窗口中打开</span>
+    </span>
+    <span class="cm-key">W</span>
+  </button>
+
+  <div class="cm-sep"></div>
+
+  <button type="button" class="cm-item" data-rm="archive">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="3" rx="1" stroke="currentColor" stroke-width="1.25"/><path d="M3.4 5.8v6.2a1.4 1.4 0 0 0 1.4 1.4h6.4a1.4 1.4 0 0 0 1.4-1.4V5.8M6.5 8.8h3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+      <span id="rm-archive-text">归档</span>
+    </span>
+    <span class="cm-key">A</span>
+  </button>
+  <button type="button" class="cm-item cm-danger" data-rm="delete">
+    <span class="cm-main">
+      <svg class="cm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.2a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.2M4.4 4.4l.6 8.2a1.2 1.2 0 0 0 1.2 1.1h3.6a1.2 1.2 0 0 0 1.2-1.1l.6-8.2M6.8 7.2v4M9.2 7.2v4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>永久删除</span>
+    </span>
+  </button>
+</div>
+
+<!-- 右键二级子菜单（项目 / 分区 / 创建聊天分支 / 复制） -->
+<div id="run-submenu" class="context-menu run-submenu" hidden role="menu"></div>
+
+<!-- 轻量单行输入弹窗（用于重命名会话 / 新建分区，替代丑陋的原生 prompt） -->
+<dialog id="quick-input-dialog" class="modal modal-sm">
+  <form id="quick-input-form" class="modal-form">
+    <div class="modal-header">
+      <h2 id="qi-title">重命名</h2>
+      <button type="button" class="icon-btn" data-close="quick-input-dialog" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field" style="margin-bottom:4px">
+        <label class="field-label" id="qi-label" for="qi-input">新名称</label>
+        <input id="qi-input" type="text" autocomplete="off" required>
+        <div class="field-hint" id="qi-hint"></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline btn-sm" data-close="quick-input-dialog">取消</button>
+      <button type="submit" id="qi-submit" class="btn btn-primary btn-sm">确定</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 快捷模型与思考强度浮动菜单 -->
+<div id="model-popover" class="model-popover" hidden>
+  <div class="mp-header">模型</div>
+  <div id="mp-list" class="mp-list"></div>
+  <div class="mp-footer">
+    <button type="button" id="mp-open-settings" class="mp-footer-btn">
+      <span>⏱ 管理模型与订阅</span>
+      <span class="mp-arrow">›</span>
+    </button>
+  </div>
+</div>
+
+<!-- 右侧悬浮：Thinking effort 二级菜单 -->
+<div id="effort-submenu" class="effort-submenu" hidden>
+  <div class="mp-header">Thinking effort</div>
+  <div id="effort-list" class="effort-list"></div>
+</div>
+
+<!-- 权限模式悬浮选择菜单（仅可查看 / 工作区内修改 / 完全权限） -->
+<div id="permission-popover" class="perm-popover" hidden>
+  <button type="button" class="perm-opt" data-perm-opt="read_only" title="仅允许读取文件、搜索与只读 Git 查看，禁止修改文件">
+    <span class="perm-opt-ico" data-perm-opt-ico="read_only"></span>
+    <span class="perm-opt-name">仅可查看</span>
+    <span class="perm-opt-check">✓</span>
+  </button>
+  <button type="button" class="perm-opt" data-perm-opt="workspace_write" title="允许在当前项目工作区内读写文件与运行命令">
+    <span class="perm-opt-ico" data-perm-opt-ico="workspace_write"></span>
+    <span class="perm-opt-name">工作区内修改</span>
+    <span class="perm-opt-check">✓</span>
+  </button>
+  <button type="button" class="perm-opt" data-perm-opt="full_access" title="开放完整文件与命令执行权限（高权限）">
+    <span class="perm-opt-ico" data-perm-opt-ico="full_access"></span>
+    <span class="perm-opt-name">完全权限</span>
+    <span class="perm-opt-check">✓</span>
+  </button>
+</div>
+
+<!-- 底部状态条悬浮详情卡（会话统计 / Token 用量 / 上下文已用） -->
+<div id="stats-popover" class="stats-popover" hidden></div>
+
+<!-- 左侧用量条右侧平行悬浮提示胶囊（如：6 天 3 小时后重置） -->
+<div id="quota-hover-pill" class="quota-hover-pill" hidden></div>
+
+<!-- 四阶段分工悬浮配置面板（含「执行」阶段的按难度自动分流） -->
+<div id="collab-stages-popover" class="collab-popover" hidden>
+  <div class="cp-head">
+    <span>四阶段分工</span>
+    <span class="cp-sub">点击任意阶段切换模型</span>
+  </div>
+  <div class="cp-rows">
+    <button type="button" class="cp-row stage-pill" data-stage-role="协调">
+      <span class="cp-role"><span class="stage-dot" style="background:var(--role-coord)"></span><span>1. 协调</span></span>
+      <span class="cp-val"><span data-stage-label="协调">默认</span><span class="stage-chev">⌄</span></span>
+    </button>
+
+    <div class="cp-exec-group">
+      <div class="cp-exec-head">
+        <button type="button" class="cp-row stage-pill cp-exec-main" data-stage-role="执行">
+          <span class="cp-role"><span class="stage-dot" style="background:var(--role-exec)"></span><span>2. 执行</span></span>
+          <span class="cp-val"><span data-stage-label="执行">默认</span><span class="stage-chev">⌄</span></span>
+        </button>
+        <button type="button" id="home-auto-route-toggle" class="route-toggle-pill cp-route-switch" title="开启后由协调员判断任务难易度，自动在下方简单/困难模型间切换">
+          <span id="home-auto-route-state" class="route-state-tag">按难度分流</span>
+        </button>
+      </div>
+      <div id="home-route-targets" class="cp-sub-rows">
+        <button type="button" id="route-easy-btn" class="cp-row cp-sub-row route-target-pill" data-route-tier="easy" title="简单任务交给该模型执行">
+          <span class="cp-role"><span class="stage-dot" style="background:var(--success)"></span><span>简单</span></span>
+          <span class="cp-val"><span id="route-easy-label">DeepSeek</span><span class="stage-chev">⌄</span></span>
+        </button>
+        <button type="button" id="route-hard-btn" class="cp-row cp-sub-row route-target-pill" data-route-tier="hard" title="困难任务交给该模型执行">
+          <span class="cp-role"><span class="stage-dot" style="background:var(--warn)"></span><span>困难</span></span>
+          <span class="cp-val"><span id="route-hard-label">GPT</span><span class="stage-chev">⌄</span></span>
+        </button>
+      </div>
+    </div>
+
+    <button type="button" class="cp-row stage-pill" data-stage-role="复核">
+      <span class="cp-role"><span class="stage-dot" style="background:var(--role-review)"></span><span>3. 复核</span></span>
+      <span class="cp-val"><span data-stage-label="复核">默认</span><span class="stage-chev">⌄</span></span>
+    </button>
+    <button type="button" class="cp-row stage-pill" data-stage-role="汇报">
+      <span class="cp-role"><span class="stage-dot" style="background:var(--role-report)"></span><span>4. 汇报</span></span>
+      <span class="cp-val"><span data-stage-label="汇报">默认</span><span class="stage-chev">⌄</span></span>
+    </button>
+  </div>
+</div>
+
+<!-- 点击图片查看大图灯箱 -->
+<div id="img-lightbox" class="img-lightbox" hidden>
+  <img id="img-lightbox-pic" src="" alt="图片预览">
+</div>
+
+<!-- 统一「插件 / MCP / 技能」管理弹窗（仿 Codex 极简三栏风格） -->
+<dialog id="extensions-dialog" class="modal modal-lg ext-modal">
+  <div class="modal-header ext-header">
+    <div>
+      <h3>插件</h3>
+      <p class="ext-subtitle">管理插件、MCP 与跨模型共享技能</p>
+    </div>
+    <div class="ext-head-actions">
+      <button type="button" id="ext-refresh-btn" class="btn btn-ghost btn-sm">刷新</button>
+      <button type="button" id="ext-new-skill-btn" class="btn btn-primary btn-sm">＋ 新建共享技能</button>
+      <button type="button" class="icon-btn" data-close="extensions-dialog" title="关闭">✕</button>
+    </div>
+  </div>
+  <div class="modal-body ext-body">
+    <div id="ext-dsh-banner" class="ext-banner" hidden>
+      <div class="ext-banner-text">
+        <strong>发现本机已安装 DeepSeek Harness (dsh)</strong>
+        <span>一键接入后，DeepSeek 可直接使用完整内置插件（文件编辑、终端、联网搜索、Office 套件、MCP）。</span>
+      </div>
+      <button type="button" id="ext-enable-dsh-btn" class="btn btn-primary btn-sm">一键启用 DSH</button>
+    </div>
+
+    <!-- 共享规则与技能 Token 占用条（跨全模型生效） -->
+    <div id="ext-budget-card" class="ext-budget-card">
+      <div class="ext-budget-top">
+        <span class="ext-budget-title">共享规则与技能 Token 占用（跨全模型生效）</span>
+        <span id="ext-budget-val" class="ext-budget-val">0 / 20,000 tokens (0.0%)</span>
+      </div>
+      <div class="ext-budget-bar"><div id="ext-budget-fill" class="ext-budget-fill" style="width:0%"></div></div>
+      <details id="ext-budget-details" class="ext-budget-details" hidden>
+        <summary><span>展开 / 收起已启用规则与共享技能明细</span></summary>
+        <div id="ext-budget-items" class="ext-budget-items"></div>
+      </details>
+    </div>
+
+    <div class="ext-toolbar">
+      <div class="ext-tabs" role="tablist">
+        <button type="button" class="ext-tab active" data-ext-tab="apps">应用与插件 <span id="ext-count-apps" class="ext-tab-cnt">0</span></button>
+        <button type="button" class="ext-tab" data-ext-tab="rules">规则 <span id="ext-count-rules" class="ext-tab-cnt">0</span></button>
+        <button type="button" class="ext-tab" data-ext-tab="mcps">MCP <span id="ext-count-mcps" class="ext-tab-cnt">0</span></button>
+        <button type="button" class="ext-tab" data-ext-tab="skills">技能 <span id="ext-count-skills" class="ext-tab-cnt">0</span></button>
+      </div>
+      <div class="ext-search-wrap">
+        <svg class="ext-search-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.3"/>
+          <path d="m10.8 10.8 2.8 2.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+        </svg>
+        <input id="ext-search-input" type="text" placeholder="搜索插件、MCP 或技能…">
+      </div>
+    </div>
+
+    <div class="ext-source-chips" id="ext-source-chips">
+      <button type="button" class="ext-chip active" data-ext-src="all">全部来源</button>
+      <button type="button" class="ext-chip" data-ext-src="workspace">当前仓库</button>
+      <button type="button" class="ext-chip" data-ext-src="workbench">工作台共享</button>
+      <button type="button" class="ext-chip" data-ext-src="codex">Codex</button>
+      <button type="button" class="ext-chip" data-ext-src="antigravity">Antigravity</button>
+      <button type="button" class="ext-chip" data-ext-src="dsh">DeepSeek Harness</button>
+    </div>
+
+    <!-- 新建 / 编辑工作台共享技能表单 -->
+    <form id="ext-skill-form" class="ext-skill-form" hidden>
+      <div class="ext-skill-form-head">
+        <strong id="ext-skill-form-title">新建工作台共享技能</strong>
+        <span class="ext-skill-form-tip">启用后自动对 GPT / Gemini / DeepSeek 全部模型生效</span>
+      </div>
+      <div id="ext-skill-templates" class="ext-templates"></div>
+      <div class="ext-form-row">
+        <label>技能名称
+          <input id="ext-skill-name" type="text" required placeholder="例如：Excel 财务数据核对规范">
+        </label>
+        <label>简短说明（选填）
+          <input id="ext-skill-desc" type="text" placeholder="一句话说明这个技能的用途">
+        </label>
+      </div>
+      <label class="ext-form-full">技能指令内容（Markdown）
+        <textarea id="ext-skill-content" rows="5" required placeholder="写下希望所有模型遵循的工作流程、输出格式或检查清单…"></textarea>
+      </label>
+      <div class="ext-form-actions">
+        <button type="button" id="ext-skill-cancel" class="btn btn-ghost btn-sm">取消</button>
+        <button type="submit" class="btn btn-primary btn-sm">保存技能</button>
+      </div>
+    </form>
+
+    <div id="ext-list" class="ext-list"></div>
+  </div>
+</dialog>
+
+<!-- 全局快捷命令面板与跨会话搜索 (Ctrl+K) -->
+<div id="cmd-palette-overlay" class="cmd-palette-overlay" hidden>
+  <div id="cmd-palette" class="cmd-palette" role="dialog" aria-modal="true" aria-label="快捷命令与全局搜索">
+    <div class="cmd-palette-head">
+      <svg class="cmd-palette-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="7.2" cy="7.2" r="4.5" stroke="currentColor" stroke-width="1.35"/>
+        <path d="m10.7 10.7 2.8 2.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+      </svg>
+      <input id="cmd-palette-input" type="text" autocomplete="off" placeholder="搜索历史会话、消息正文、工作区文件，或输入快捷命令…">
+      <kbd class="cmd-kbd-esc">Esc</kbd>
+    </div>
+    <div id="cmd-palette-list" class="cmd-palette-list"></div>
+    <div class="cmd-palette-foot">
+      <span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span>
+      <span><kbd>Enter</kbd> 直达 / 执行</span>
+      <span><kbd>Ctrl+K</kbd> 随时唤起</span>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

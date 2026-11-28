@@ -1,0 +1,10 @@
+workbench.db
+workbench.db-*
+uploads/
+*.lnk
+*.zip
+*.docx
+.env
+*.log
+__pycache__/
+*.pyc
