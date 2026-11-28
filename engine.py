@@ -36,7 +36,7 @@ class EventHub:
         self._closed = False
 
     def subscribe(self):
-        q = queue.Queue(maxsize=256)
+        q = queue.Queue(maxsize=2048)
         with self._lock:
             if self._closed:
                 q.put_nowait(None)

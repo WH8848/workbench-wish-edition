@@ -1035,6 +1035,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return self._send(500, {"error": str(exc)})
 
     def _handle_sse_events(self):
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store")
@@ -1042,14 +1046,39 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
-        def _write_event(ev_name, payload):
-            chunk = f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
-            self.wfile.write(chunk)
+        def _format_event(ev_name, payload):
+            return f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+
+        def _write_events(items):
+            if not items:
+                return
+            # 合并同一瞬间积压的连续文本/思考增量，减少 JSON 序列化与 DOM 重绘开销
+            merged = []
+            for ev_name, payload in items:
+                if (
+                    ev_name == "stream_delta"
+                    and isinstance(payload, dict)
+                    and payload.get("kind") in ("content", "thinking")
+                    and payload.get("delta")
+                    and merged
+                    and merged[-1][0] == "stream_delta"
+                    and isinstance(merged[-1][1], dict)
+                    and merged[-1][1].get("kind") == payload.get("kind")
+                    and merged[-1][1].get("run_id") == payload.get("run_id")
+                    and merged[-1][1].get("attempt_id") == payload.get("attempt_id")
+                ):
+                    prev = dict(merged[-1][1])
+                    prev["delta"] = str(prev.get("delta") or "") + str(payload.get("delta") or "")
+                    merged[-1] = (ev_name, prev)
+                else:
+                    merged.append((ev_name, payload))
+            buf = b"".join(_format_event(n, p) for n, p in merged)
+            self.wfile.write(buf)
             self.wfile.flush()
 
         sub_q = self.engine.events.subscribe()
         try:
-            _write_event("hello", {"active_streams": self.engine.get_stream_snapshot()})
+            _write_events([("hello", {"active_streams": self.engine.get_stream_snapshot()})])
             while not self.engine.stop_event.is_set():
                 try:
                     item = sub_q.get(timeout=15.0)
@@ -1059,8 +1088,20 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     continue
                 if item is None:
                     break
-                ev_name, payload = item
-                _write_event(ev_name, payload)
+                batch = [item]
+                stop_after = False
+                for _ in range(128):
+                    try:
+                        nxt = sub_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        stop_after = True
+                        break
+                    batch.append(nxt)
+                _write_events(batch)
+                if stop_after:
+                    break
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:
