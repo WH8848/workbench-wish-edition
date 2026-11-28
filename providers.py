@@ -166,6 +166,103 @@ PROVIDER_PRESETS = [
 ]
 
 
+PROVIDER_CAPABILITIES = {
+    "codex_cli": {
+        "kind": "codex_cli",
+        "transport": "app_server",
+        "streaming": True,
+        "thinking": True,
+        "images": True,
+        "tools": True,
+        "session_reuse": True,
+        "steering": True,
+        "native_rules": False,
+        "needs_api_key": False,
+        "effort_levels": ["low", "medium", "high", "xhigh"],
+    },
+    "gemini_cli": {
+        "kind": "gemini_cli",
+        "transport": "acp",
+        "streaming": True,
+        "thinking": True,
+        "images": True,
+        "tools": True,
+        "session_reuse": True,
+        "steering": True,
+        "native_rules": True,
+        "needs_api_key": False,
+        "effort_levels": [],
+    },
+    "dsh_cli": {
+        "kind": "dsh_cli",
+        "transport": "acp",
+        "streaming": True,
+        "thinking": True,
+        "images": False,
+        "tools": True,
+        "session_reuse": True,
+        "steering": False,
+        "native_rules": False,
+        "needs_api_key": False,
+        "effort_levels": [],
+    },
+    "http": {
+        "kind": "http",
+        "transport": "http_sse",
+        "streaming": True,
+        "thinking": True,
+        "images": True,
+        "tools": True,
+        "session_reuse": False,
+        "steering": False,
+        "native_rules": False,
+        "needs_api_key": True,
+        "effort_levels": [],
+    },
+    "mock": {
+        "kind": "mock",
+        "transport": "local",
+        "streaming": True,
+        "thinking": True,
+        "images": False,
+        "tools": False,
+        "session_reuse": False,
+        "steering": False,
+        "native_rules": False,
+        "needs_api_key": False,
+        "effort_levels": [],
+    },
+}
+
+
+def get_provider_capabilities(kind, model="", provider_name="", base_url=""):
+    """Return normalized capability flags for a provider/model combination."""
+    from storage import infer_context_limit
+
+    k = str(kind or "http").strip().lower()
+    if k in ("模拟模型",):
+        k = "mock"
+    elif k in ("真实模型",):
+        k = "http"
+    base = dict(PROVIDER_CAPABILITIES.get(k, PROVIDER_CAPABILITIES["http"]))
+    m = str(model or "").strip().lower()
+    p = str(provider_name or "").strip().lower()
+    u = str(base_url or "").strip().lower()
+
+    if k == "http":
+        is_ds = "deepseek" in m or "deepseek" in p or "deepseek" in u
+        if is_ds:
+            base["effort_levels"] = ["none", "low", "medium", "high", "max"]
+            base["images"] = False
+        elif _is_local_url(u) or "ollama" in p:
+            base["needs_api_key"] = False
+            base["images"] = any(tok in m for tok in ("vl", "vision", "llava", "gemma3", "minicpm"))
+        else:
+            base["images"] = not any(tok in m for tok in ("deepseek-r1", "qwq"))
+    base["context_window"] = infer_context_limit(model, provider_name or k)
+    return base
+
+
 def _sanitize_error_text(text):
     cleaned = re.sub(r"(?i)(bearer\s+)[a-z0-9._\-+/=]+", r"\1***", str(text or ""))
     cleaned = re.sub(r"\bsk-[a-zA-Z0-9_\-]{8,}\b", "sk-***", cleaned)
@@ -449,7 +546,12 @@ class ProviderError(Exception):
 
 
 class SimulatedProvider:
+    kind = "mock"
     name = "模拟模型"
+
+    @property
+    def capabilities(self):
+        return get_provider_capabilities(self.kind, model="simulated", provider_name=self.name)
 
     def complete(self, request, on_event=None):
         phase = request.get("phase", "direct")
@@ -509,7 +611,12 @@ class SimulatedProvider:
 
 
 class CodexCLIProvider:
+    kind = "codex_cli"
     name = "ChatGPT 订阅 (Codex)"
+
+    @property
+    def capabilities(self):
+        return get_provider_capabilities(self.kind, model=self.model, provider_name=self.name)
 
     def __init__(self, model="auto", timeout=180, binary=None, effort=None):
         self.model = str(model or "auto").strip()
@@ -719,7 +826,12 @@ class CodexCLIProvider:
 
 
 class GeminiCLIProvider:
+    kind = "gemini_cli"
     name = "Gemini 订阅 (Antigravity)"
+
+    @property
+    def capabilities(self):
+        return get_provider_capabilities(self.kind, model=self.model, provider_name=self.name)
 
     def __init__(self, model="auto", timeout=180, binary=None):
         self.model = str(model or "auto").strip()
@@ -902,7 +1014,12 @@ class GeminiCLIProvider:
 
 
 class DshCLIProvider:
+    kind = "dsh_cli"
     name = "DeepSeek Harness (dsh)"
+
+    @property
+    def capabilities(self):
+        return get_provider_capabilities(self.kind, model=self.model, provider_name=self.name)
 
     def __init__(self, model="deepseek-flash", timeout=180, binary=None):
         self.model = str(model or "deepseek-flash").strip()
@@ -966,7 +1083,12 @@ class DshCLIProvider:
 
 
 class HTTPProvider:
+    kind = "http"
     name = "真实模型"
+
+    @property
+    def capabilities(self):
+        return get_provider_capabilities(self.kind, model=self.model, provider_name=self.name, base_url=self.base_url)
 
     def __init__(self, base_url=None, model=None, api_key=None, timeout=120, effort=None):
         self.base_url = (base_url or os.environ.get("AI_WORKBENCH_BASE_URL", "")).strip()
@@ -1952,6 +2074,23 @@ def get_model_catalog(storage):
             "efforts": [],
         }],
     })
+    provider_by_id = {p["id"]: p for p in providers if p.get("id") is not None}
+    for sec in sections:
+        sec_kind = sec.get("kind") or "http"
+        p_cfg = provider_by_id.get(sec.get("provider_id")) or {}
+        sec["capabilities"] = get_provider_capabilities(
+            sec_kind,
+            model=p_cfg.get("default_model", ""),
+            provider_name=sec.get("title", ""),
+            base_url=p_cfg.get("base_url", ""),
+        )
+        for item in sec.get("items") or []:
+            item["capabilities"] = get_provider_capabilities(
+                item.get("service") or sec_kind,
+                model=item.get("model", ""),
+                provider_name=item.get("provider_name") or sec.get("title", ""),
+                base_url=p_cfg.get("base_url", ""),
+            )
     return sections
 
 

@@ -12,7 +12,7 @@ from checkpoints import capture_checkpoint, get_project_memory_prompt
 from cli_sessions import AGY_POOL, CODEX_POOL, DSH_POOL, shutdown_cli_sessions
 from extensions import get_enabled_rules_prompt, get_enabled_skills_prompt
 from notifier import APP_NAME, notify_windows
-from providers import ProviderError, provider_for
+from providers import ProviderError, get_provider_capabilities, provider_for
 from storage import compute_compaction_threshold, estimate_tokens
 from workspace_tools import normalize_permission_mode
 
@@ -842,10 +842,27 @@ class TaskEngine:
     def _default_members(self):
         return self.default_members()
 
+    def _member_capabilities(self, member):
+        kind = self._resolve_member_provider_kind(member)
+        base_url = ""
+        pname = str((member or {}).get("provider_name") or "")
+        if isinstance(member, dict) and member.get("provider_id") is not None:
+            try:
+                p_cfg = self.storage.get_provider(int(member["provider_id"]), include_secrets=False)
+                if p_cfg:
+                    base_url = p_cfg.get("base_url", "")
+                    pname = pname or p_cfg.get("name", "")
+            except (TypeError, ValueError):
+                pass
+        return get_provider_capabilities(kind, model=(member or {}).get("model", ""), provider_name=pname, base_url=base_url)
+
     def enrich_run(self, run):
         if not run:
             return None
         members = run.get("members") or []
+        for m in members:
+            if isinstance(m, dict):
+                m["capabilities"] = self._member_capabilities(m)
         if run.get("mode") == "direct":
             owner = members[0] if members else {"id": "assistant", "display_name": "AI 助手", "service": "mock", "model": "simulated"}
         else:
@@ -854,6 +871,7 @@ class TaskEngine:
         run["current_owner"] = owner.get("display_name", "")
         run["current_model"] = owner.get("model", "")
         run["current_service"] = owner.get("service", "mock")
+        run["current_capabilities"] = owner.get("capabilities") or self._member_capabilities(owner)
         live = self.get_stream_snapshot(run["id"])
         if live:
             run["live_stream"] = live
@@ -1431,12 +1449,22 @@ class TaskEngine:
             self._emit_run_updated(run_id, "failed")
 
     def _resolve_member_provider_kind(self, member):
-        p_kind = str((member or {}).get("service") or "")
-        if p_kind != "gemini_cli" and isinstance(member, dict) and member.get("provider_id") is not None:
-            p_cfg = self.storage.get_provider(int(member["provider_id"]), include_secrets=False)
-            if p_cfg and (p_cfg.get("kind") == "gemini_cli" or p_cfg.get("preset") == "gemini_cli"):
-                p_kind = "gemini_cli"
-        return p_kind
+        p_kind = str((member or {}).get("service") or "mock").strip()
+        if p_kind in ("模拟模型",):
+            return "mock"
+        if isinstance(member, dict) and member.get("provider_id") is not None:
+            try:
+                p_cfg = self.storage.get_provider(int(member["provider_id"]), include_secrets=False)
+            except (TypeError, ValueError):
+                p_cfg = None
+            if p_cfg:
+                cfg_kind = str(p_cfg.get("kind") or "").strip()
+                preset = str(p_cfg.get("preset") or "").strip()
+                if cfg_kind in ("codex_cli", "gemini_cli", "dsh_cli", "http"):
+                    return cfg_kind
+                if preset in ("codex_cli", "gemini_cli", "dsh_cli"):
+                    return preset
+        return "http" if p_kind == "真实模型" else (p_kind or "mock")
 
     def _direct(self, run_id):
         run = self.storage.get_run(run_id)

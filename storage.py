@@ -156,6 +156,7 @@ class Storage:
             ("runs", "round_started_attempt", "INTEGER NOT NULL DEFAULT 0"),
             ("runs", "context_summary", "TEXT NOT NULL DEFAULT ''"),
             ("runs", "summary_until_msg_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "worktree_json", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "meta_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("attempts", "provider_name", "TEXT NOT NULL DEFAULT ''"),
             ("attempts", "model_name", "TEXT NOT NULL DEFAULT ''"),
@@ -180,6 +181,12 @@ class Storage:
         d["section"] = str(d.get("section") or "")
         d["context_summary"] = str(d.get("context_summary") or "")
         d["summary_until_msg_id"] = int(d.get("summary_until_msg_id") or 0)
+        raw_wt = d.pop("worktree_json", "")
+        try:
+            wt = json.loads(raw_wt) if raw_wt else None
+            d["worktree"] = wt if isinstance(wt, dict) and wt.get("active") else None
+        except Exception:
+            d["worktree"] = None
         return d
 
     def _project_dict(self, row):
@@ -523,6 +530,7 @@ class Storage:
             "round_started_attempt",
             "context_summary",
             "summary_until_msg_id",
+            "worktree_json",
         }
         touch_updated = changes.pop("_touch_updated", True)
         changes = {k: v for k, v in changes.items() if k in allowed}

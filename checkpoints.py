@@ -534,3 +534,304 @@ def get_project_memory_prompt(storage, workspace_dir):
     if not info["enabled"] or not info["content"].strip():
         return ""
     return f"【项目记忆与规范 ({Path(info['path']).name})】\n{info['content'].strip()[:12000]}"
+
+
+# ---- Git Worktree 隔离分支管理 ----
+
+WORKTREE_DIR_NAME = ".ai-workbench-worktrees"
+WORKTREE_BRANCH_PREFIX = "workbench/"
+
+
+def _git_author_env():
+    return {
+        "GIT_AUTHOR_NAME": "AI Workbench",
+        "GIT_AUTHOR_EMAIL": "workbench@local",
+        "GIT_COMMITTER_NAME": "AI Workbench",
+        "GIT_COMMITTER_EMAIL": "workbench@local",
+    }
+
+
+def _safe_worktree_path(path_str):
+    p = Path(str(path_str or "").strip()).resolve()
+    return p if any(part == WORKTREE_DIR_NAME for part in p.parts) else None
+
+
+def get_main_git_root(workspace_dir):
+    """Resolve the primary Git repository root even when workspace_dir is inside a linked worktree."""
+    repo_root = get_git_root(workspace_dir)
+    if not repo_root:
+        return None
+    rc, common_out, _ = _run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo_root, timeout=5)
+    if rc == 0 and common_out.strip():
+        common_p = Path(common_out.strip()).resolve()
+        if common_p.name.lower() == ".git" and common_p.parent.is_dir():
+            return common_p.parent
+    return repo_root
+
+
+def list_git_worktrees(workspace_dir):
+    repo_root = get_main_git_root(workspace_dir)
+    if not repo_root:
+        return []
+    rc, out, _ = _run_git(["worktree", "list", "--porcelain"], repo_root, timeout=6)
+    if rc != 0 or not out.strip():
+        return []
+    items = []
+    cur = {}
+    for raw in out.splitlines() + [""]:
+        line = raw.strip()
+        if not line:
+            if cur.get("path"):
+                p = Path(cur["path"]).resolve()
+                cur["path"] = str(p)
+                cur["is_main"] = p == repo_root.resolve()
+                cur["is_workbench"] = _safe_worktree_path(p) is not None
+                items.append(cur)
+            cur = {}
+            continue
+        if line.startswith("worktree "):
+            cur["path"] = line[9:].strip()
+        elif line.startswith("HEAD "):
+            cur["head"] = line[5:].strip()
+        elif line.startswith("branch "):
+            ref = line[7:].strip()
+            cur["branch"] = ref.removeprefix("refs/heads/")
+        elif line == "detached":
+            cur["detached"] = True
+    return items
+
+
+def get_worktree_status(workspace_dir, worktree_meta=None):
+    repo_root = get_git_root(workspace_dir)
+    if not repo_root:
+        return {
+            "is_git": False,
+            "active": False,
+            "worktree": None,
+            "worktrees": [],
+        }
+    main_root = get_main_git_root(workspace_dir) or repo_root
+    _, cur_branch, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], repo_root, timeout=4)
+    cur_branch = cur_branch.strip()
+    wt_list = list_git_worktrees(str(main_root))
+
+    meta = dict(worktree_meta) if isinstance(worktree_meta, dict) and worktree_meta.get("active") else None
+    active_path = Path(meta["path"]).resolve() if (meta and meta.get("path")) else None
+    if meta and active_path and not active_path.is_dir():
+        meta = None
+
+    if not meta and _safe_worktree_path(repo_root) is not None:
+        _, main_branch, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], main_root, timeout=4)
+        meta = {
+            "active": True,
+            "path": str(repo_root.resolve()),
+            "branch": cur_branch,
+            "base_repo": str(main_root.resolve()),
+            "base_branch": main_branch.strip() or "main",
+        }
+
+    dirty_count = 0
+    ahead_count = 0
+    if meta and Path(meta["path"]).is_dir():
+        rc_st, st_out, _ = _run_git(["status", "--porcelain=v1"], meta["path"], timeout=5)
+        if rc_st == 0:
+            dirty_count = len([ln for ln in st_out.splitlines() if ln.strip()])
+        base_ref = meta.get("base_branch") or meta.get("base_head") or ""
+        if base_ref:
+            rc_ah, ah_out, _ = _run_git(["rev-list", "--count", f"{base_ref}..HEAD"], meta["path"], timeout=5)
+            if rc_ah == 0 and ah_out.strip().isdigit():
+                ahead_count = int(ah_out.strip())
+        meta["dirty_count"] = dirty_count
+        meta["ahead_count"] = ahead_count
+
+    return {
+        "is_git": True,
+        "repo_root": str(repo_root.resolve()),
+        "main_repo": str(main_root.resolve()),
+        "current_branch": cur_branch,
+        "active": bool(meta),
+        "worktree": meta,
+        "worktrees": wt_list,
+    }
+
+
+def create_run_worktree(workspace_dir, run_id, branch_name=None):
+    """Create an isolated Git worktree and branch for a run without touching the main working directory."""
+    main_root = get_main_git_root(workspace_dir)
+    if not main_root:
+        raise ValueError("当前工作区不是 Git 仓库，无法创建隔离分支")
+    rc_head, head_out, err_head = _run_git(["rev-parse", "--verify", "HEAD"], main_root, timeout=5)
+    if rc_head != 0 or not head_out.strip():
+        raise ValueError(f"当前 Git 仓库尚无提交记录，无法创建隔离分支：{err_head.strip()}")
+    base_head = head_out.strip()
+    _, base_branch_out, _ = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], main_root, timeout=4)
+    base_branch = base_branch_out.strip() or "HEAD"
+
+    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(branch_name or "").strip()).strip("-.")
+    branch = f"{WORKTREE_BRANCH_PREFIX}{safe_slug}" if safe_slug else f"{WORKTREE_BRANCH_PREFIX}run-{int(run_id)}"
+    if not branch.startswith(WORKTREE_BRANCH_PREFIX):
+        branch = f"{WORKTREE_BRANCH_PREFIX}{branch}"
+
+    # Ensure unique branch name
+    rc_chk, _, _ = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], main_root, timeout=4)
+    if rc_chk == 0:
+        branch = f"{branch}-{int(time.time()) % 100000}"
+
+    wt_parent = main_root.parent / WORKTREE_DIR_NAME
+    wt_parent.mkdir(parents=True, exist_ok=True)
+    safe_repo = re.sub(r"[^a-zA-Z0-9._\u4e00-\u9fff-]+", "_", main_root.name).strip("_") or "repo"
+    wt_dir = wt_parent / f"{safe_repo}-run-{int(run_id)}"
+    if wt_dir.exists():
+        wt_dir = wt_parent / f"{safe_repo}-run-{int(run_id)}-{int(time.time()) % 100000}"
+
+    rc_add, _, err_add = _run_git(
+        ["worktree", "add", "-b", branch, str(wt_dir), base_head],
+        main_root,
+        timeout=25,
+    )
+    if rc_add != 0:
+        raise RuntimeError(f"创建 Git Worktree 失败：{err_add.strip() or '未知错误'}")
+
+    from datetime import datetime, timezone
+    return {
+        "active": True,
+        "run_id": int(run_id),
+        "path": str(wt_dir.resolve()),
+        "branch": branch,
+        "base_repo": str(main_root.resolve()),
+        "base_branch": base_branch,
+        "base_head": base_head[:12],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def merge_run_worktree(worktree_meta, run_id=0, commit_message="", cleanup=True):
+    """Commit pending worktree changes if any, safely merge back into the main repo, and optionally clean up."""
+    if not isinstance(worktree_meta, dict) or not worktree_meta.get("path"):
+        raise ValueError("当前会话未开启 Worktree 隔离分支")
+    wt_path = _safe_worktree_path(worktree_meta["path"])
+    if not wt_path or not wt_path.is_dir():
+        raise ValueError("隔离 Worktree 目录不存在或不在受管目录内")
+    branch = str(worktree_meta.get("branch") or "").strip()
+    if not branch.startswith(WORKTREE_BRANCH_PREFIX):
+        raise ValueError("仅允许合并工作台创建的隔离分支")
+    base_repo = Path(str(worktree_meta.get("base_repo") or "")).resolve()
+    if not base_repo.is_dir():
+        base_repo = get_main_git_root(str(wt_path))
+    if not base_repo or not base_repo.is_dir():
+        raise ValueError("找不到关联的主仓库目录")
+
+    # 1. Check main repo for uncommitted tracked changes to avoid destructive merge conflicts
+    rc_mst, mst_out, _ = _run_git(["status", "--porcelain=v1", "--untracked-files=no"], base_repo, timeout=6)
+    if rc_mst == 0 and mst_out.strip():
+        raise ValueError("主仓库当前有未提交的修改，请先提交或暂存主仓库变更后再合并隔离分支")
+
+    # 2. Auto-commit pending changes inside the isolated worktree
+    auto_committed = False
+    rc_wst, wst_out, _ = _run_git(["status", "--porcelain=v1"], wt_path, timeout=6)
+    if rc_wst == 0 and wst_out.strip():
+        rc_add, _, err_add = _run_git(["add", "-A"], wt_path, timeout=15)
+        if rc_add != 0:
+            raise RuntimeError(f"暂存隔离分支变更失败：{err_add.strip()}")
+        msg = str(commit_message or "").strip() or f"AI Workbench worktree changes (run #{run_id or worktree_meta.get('run_id', '')})"
+        rc_cm, _, err_cm = _run_git(["commit", "-m", msg], wt_path, env_extra=_git_author_env(), timeout=15)
+        if rc_cm != 0:
+            raise RuntimeError(f"提交隔离分支变更失败：{err_cm.strip()}")
+        auto_committed = True
+
+    # 3. Check whether there are actually commits ahead of main HEAD
+    rc_cnt, cnt_out, _ = _run_git(["rev-list", "--count", f"HEAD..{branch}"], base_repo, timeout=6)
+    commits_ahead = int(cnt_out.strip()) if (rc_cnt == 0 and cnt_out.strip().isdigit()) else 0
+    if commits_ahead == 0:
+        cleaned = False
+        if cleanup:
+            remove_run_worktree(worktree_meta, delete_branch=True, force=True)
+            cleaned = True
+        return {
+            "ok": True,
+            "merged": False,
+            "commits_merged": 0,
+            "auto_committed": auto_committed,
+            "cleaned_up": cleaned,
+            "base_repo": str(base_repo),
+            "message": "隔离分支暂无新改动" + ("，已自动清理隔离目录" if cleaned else ""),
+        }
+
+    # 4. Save hidden safety checkpoint in main repo before merging
+    backup = capture_checkpoint(str(base_repo), int(run_id or worktree_meta.get("run_id") or 0), label=f"合并 {branch} 前备份", kind="pre_merge")
+
+    # 5. Perform merge in main repo
+    merge_msg = str(commit_message or "").strip() or f"Merge {branch} into main workspace"
+    rc_m, m_out, m_err = _run_git(
+        ["merge", "--no-ff", branch, "-m", merge_msg],
+        base_repo,
+        env_extra=_git_author_env(),
+        timeout=25,
+    )
+    if rc_m != 0:
+        # Abort conflicted merge immediately so main repo stays untouched
+        _run_git(["merge", "--abort"], base_repo, timeout=8)
+        detail = (m_err or m_out or "存在代码冲突").strip()[:300]
+        raise RuntimeError(f"合并发生冲突，已自动中止并保持主仓库完好（隔离分支仍保留）：{detail}")
+
+    _, new_head, _ = _run_git(["rev-parse", "--short", "HEAD"], base_repo, timeout=4)
+    cleaned = False
+    if cleanup:
+        remove_run_worktree(worktree_meta, delete_branch=True, force=True)
+        cleaned = True
+
+    return {
+        "ok": True,
+        "merged": True,
+        "commits_merged": commits_ahead,
+        "auto_committed": auto_committed,
+        "cleaned_up": cleaned,
+        "merge_commit": new_head.strip(),
+        "base_repo": str(base_repo),
+        "branch": branch,
+        "backup": backup,
+    }
+
+
+def remove_run_worktree(worktree_meta, delete_branch=True, force=True):
+    """Safely remove a workbench-managed Git worktree directory and optionally its temporary branch."""
+    if not isinstance(worktree_meta, dict) or not worktree_meta.get("path"):
+        raise ValueError("缺少 Worktree 路径信息")
+    wt_path = _safe_worktree_path(worktree_meta["path"])
+    if not wt_path:
+        raise ValueError("安全拦截：拒绝删除非工作台托管的目录")
+    base_repo = Path(str(worktree_meta.get("base_repo") or "")).resolve()
+    if not base_repo.is_dir() and wt_path.is_dir():
+        base_repo = get_main_git_root(str(wt_path))
+
+    if base_repo and base_repo.is_dir():
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.append(str(wt_path))
+        rc_rm, _, err_rm = _run_git(args, base_repo, timeout=15)
+        if rc_rm != 0 and wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+        _run_git(["worktree", "prune"], base_repo, timeout=8)
+    elif wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+
+    # Clean up empty .ai-workbench-worktrees container folder if nothing left
+    try:
+        if wt_path.parent.name == WORKTREE_DIR_NAME and wt_path.parent.is_dir() and not any(wt_path.parent.iterdir()):
+            wt_path.parent.rmdir()
+    except OSError:
+        pass
+
+    branch = str(worktree_meta.get("branch") or "").strip()
+    branch_deleted = False
+    if delete_branch and branch.startswith(WORKTREE_BRANCH_PREFIX) and base_repo and base_repo.is_dir():
+        rc_br, _, _ = _run_git(["branch", "-D" if force else "-d", branch], base_repo, timeout=6)
+        branch_deleted = rc_br == 0
+
+    return {
+        "ok": True,
+        "removed_path": str(wt_path),
+        "branch_deleted": branch_deleted,
+        "base_repo": str(base_repo) if base_repo else "",
+    }

@@ -968,6 +968,100 @@ class WorkbenchTests(unittest.TestCase):
         self.assertIn("480", str(ctx.exception))
         self.assertIn(("turn/interrupt", {"threadId": "th-timeout", "turnId": "turn-99"}), sent)
 
+    def test_phase3_provider_capabilities_and_esm_static_serving(self):
+        from providers import CodexCLIProvider, DshCLIProvider, GeminiCLIProvider, HTTPProvider, SimulatedProvider
+
+        # 1. 各 Provider 实例均具备结构化能力声明
+        self.assertEqual(CodexCLIProvider(model="gpt-6-sol").capabilities["transport"], "app_server")
+        self.assertEqual(CodexCLIProvider(model="gpt-6-sol").capabilities["context_window"], 400_000)
+        self.assertTrue(CodexCLIProvider(model="gpt-6-sol").capabilities["images"])
+        self.assertTrue(GeminiCLIProvider(model="gemini-4-neon-high").capabilities["native_rules"])
+        self.assertEqual(GeminiCLIProvider(model="gemini-4-neon-high").capabilities["context_window"], 1_000_000)
+        self.assertFalse(DshCLIProvider(model="deepseek-flash").capabilities["images"])
+        self.assertIn("max", HTTPProvider(base_url="https://api.deepseek.com/v1", model="deepseek-flash", api_key="k").capabilities["effort_levels"])
+        self.assertFalse(SimulatedProvider().capabilities["tools"])
+
+        # 2. /api/providers、/api/models 与 /api/runs/<id> 均暴露 capabilities
+        _, prov_resp = self.call("GET", "/api/providers")
+        self.assertIn("capabilities", prov_resp)
+        self.assertIn("codex_cli", prov_resp["capabilities"])
+        _, mod_resp = self.call("GET", "/api/models")
+        self.assertTrue(mod_resp["sections"])
+        self.assertIn("capabilities", mod_resp["sections"][0])
+
+        _, created = self.call("POST", "/api/runs", {"title": "能力测试", "goal": "核对能力位", "mode": "direct"})
+        _, detail = self.call("GET", f"/api/runs/{created['id']}")
+        self.assertIn("current_capabilities", detail)
+        self.assertIn("context_window", detail["current_capabilities"])
+
+        # 3. 静态 ES 模块返回严格的 application/javascript MIME
+        import urllib.request
+        for rel in ("/static/app.js", "/static/modules/state.js", "/static/modules/worktree_ui.js"):
+            with urllib.request.urlopen(f"{self.base}{rel}") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("javascript", (resp.headers.get("Content-Type") or "").lower())
+
+    def test_phase3_git_worktree_create_merge_and_remove(self):
+        import shutil, subprocess
+        from urllib.parse import quote
+
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "git is required for worktree tests")
+
+        # 1. 初始化临时主仓库
+        repo = Path(self.tmp.name) / "wt_main_repo"
+        repo.mkdir()
+        env = os.environ.copy()
+        env.update({"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@local", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@local"})
+        subprocess.run([git_bin, "init"], cwd=repo, check=True, capture_output=True)
+        (repo / "base.txt").write_text("hello main\n", encoding="utf-8")
+        subprocess.run([git_bin, "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run([git_bin, "commit", "-m", "init main"], cwd=repo, env=env, check=True, capture_output=True)
+
+        # 2. 创建会话并开启 Worktree 隔离分支
+        _, created = self.call("POST", "/api/runs", {"title": "Worktree 测试", "goal": "并行改代码", "mode": "direct", "workspace_dir": str(repo)})
+        rid = created["id"]
+        _, wt_res = self.call("POST", f"/api/runs/{rid}/worktree/create", {})
+        self.assertTrue(wt_res["ok"])
+        wt_path = Path(wt_res["worktree"]["path"])
+        wt_branch = wt_res["worktree"]["branch"]
+        self.assertTrue(wt_path.is_dir())
+        self.assertTrue(wt_branch.startswith("workbench/"))
+        self.assertEqual(Path(wt_res["run"]["workspace_dir"]).resolve(), wt_path.resolve())
+
+        # 3. 仅在隔离目录改代码，主仓库完全不受影响
+        (wt_path / "feature.txt").write_text("isolated change\n", encoding="utf-8")
+        (wt_path / "base.txt").write_text("hello worktree\n", encoding="utf-8")
+        self.assertFalse((repo / "feature.txt").exists())
+        self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "hello main\n")
+
+        _, wt_st = self.call("GET", f"/api/runs/{rid}/worktree")
+        self.assertTrue(wt_st["active"])
+        self.assertGreaterEqual(wt_st["worktree"]["dirty_count"], 2)
+        _, diff_resp = self.call("GET", f"/api/workspace/diff?dir={quote(str(wt_path))}&run_id={rid}")
+        self.assertTrue(diff_resp["worktree"]["active"])
+
+        # 4. 一键合并回主仓库并自动清理隔离目录
+        _, merged = self.call("POST", f"/api/runs/{rid}/worktree/merge", {"cleanup": True})
+        self.assertTrue(merged["ok"])
+        self.assertTrue(merged["result"]["merged"])
+        self.assertTrue(merged["result"]["cleaned_up"])
+        self.assertFalse(wt_path.exists())
+        self.assertEqual((repo / "feature.txt").read_text(encoding="utf-8"), "isolated change\n")
+        self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "hello worktree\n")
+        self.assertEqual(Path(merged["run"]["workspace_dir"]).resolve(), repo.resolve())
+        self.assertIsNone(merged["run"]["worktree"])
+
+        # 5. 再次开启隔离分支 -> 测试放弃并清理
+        _, wt2 = self.call("POST", f"/api/runs/{rid}/worktree/create", {"branch": "scratch-exp"})
+        wt2_path = Path(wt2["worktree"]["path"])
+        (wt2_path / "discard.txt").write_text("throw away\n", encoding="utf-8")
+        _, rm_res = self.call("POST", f"/api/runs/{rid}/worktree/remove", {"delete_branch": True})
+        self.assertTrue(rm_res["ok"])
+        self.assertFalse(wt2_path.exists())
+        self.assertFalse((repo / "discard.txt").exists())
+        self.assertIsNone(rm_res["run"]["worktree"])
+
 
 if __name__ == "__main__":
     unittest.main()

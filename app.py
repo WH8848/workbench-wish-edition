@@ -18,9 +18,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from checkpoints import (
     capture_checkpoint,
+    create_run_worktree,
     get_workspace_diff,
+    get_worktree_status,
     list_run_checkpoints,
+    merge_run_worktree,
     read_project_memory,
+    remove_run_worktree,
     restore_checkpoint,
     save_project_memory,
 )
@@ -38,10 +42,12 @@ from providers import (
     DshCLIProvider,
     GeminiCLIProvider,
     HTTPProvider,
+    PROVIDER_CAPABILITIES,
     PROVIDER_PRESETS,
     ProviderError,
     get_cli_status,
     get_model_catalog,
+    get_provider_capabilities,
     get_quota_summary,
     launch_cli_login,
 )
@@ -225,6 +231,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     run_id = int(bits[2])
                     after = int(qs.get("after", [0])[0])
                     return self._send(200, self.engine.storage.get_messages(run_id, after))
+                if len(bits) == 4 and bits[3] == "worktree":
+                    run_id = int(bits[2])
+                    run = self.engine.storage.get_run(run_id)
+                    if not run:
+                        return self._send(404, {"error": "任务不存在"})
+                    st = get_worktree_status(run.get("workspace_dir") or "", run.get("worktree"))
+                    return self._send(200, st)
                 if len(bits) == 3:
                     run = self.engine.enrich_run(self.engine.storage.get_run(int(bits[2])))
                     if not run:
@@ -261,7 +274,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 target_ref = qs.get("target", [""])[0] or None
                 diff_data = get_workspace_diff(ws, base_ref=base_ref, target_ref=target_ref)
                 cps = list_run_checkpoints(ws, int(run_id_raw)) if run_id_raw and run_id_raw.isdigit() else []
-                return self._send(200, {"diff": diff_data, "checkpoints": cps})
+                wt_meta = None
+                if run_id_raw and run_id_raw.isdigit():
+                    r_obj = self.engine.storage.get_run(int(run_id_raw))
+                    wt_meta = r_obj.get("worktree") if r_obj else None
+                wt_status = get_worktree_status(ws, wt_meta)
+                return self._send(200, {"diff": diff_data, "checkpoints": cps, "worktree": wt_status})
             if path == "/api/workspace/memory":
                 ws = qs.get("dir", [""])[0] or str(ROOT)
                 return self._send(200, read_project_memory(self.engine.storage, ws))
@@ -272,9 +290,19 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 res["files"] = self._search_workspace_files(ws, q, limit=18)
                 return self._send(200, res)
             if path == "/api/providers":
+                provs = self.engine.storage.list_providers(include_secrets=False)
+                for p in provs:
+                    k = p.get("kind") or (p.get("preset") if p.get("preset") in ("codex_cli", "gemini_cli", "dsh_cli") else "http")
+                    p["capabilities"] = get_provider_capabilities(
+                        k,
+                        model=p.get("default_model", ""),
+                        provider_name=p.get("name", ""),
+                        base_url=p.get("base_url", ""),
+                    )
                 return self._send(200, {
-                    "providers": self.engine.storage.list_providers(include_secrets=False),
+                    "providers": provs,
                     "presets": PROVIDER_PRESETS,
+                    "capabilities": PROVIDER_CAPABILITIES,
                 })
             if path == "/api/cli/status":
                 return self._send(200, {"cli": get_cli_status()})
@@ -391,6 +419,63 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     if hasattr(os, "startfile"):
                         os.startfile(str(target))
                     return self._send(200, {"ok": True, "path": str(target)})
+                if len(bits) == 5 and bits[3] == "worktree":
+                    run = self.engine.storage.get_run(run_id)
+                    if not run:
+                        raise KeyError(run_id)
+                    wt_action = bits[4]
+                    if wt_action == "create":
+                        if run.get("worktree") and run["worktree"].get("active") and Path(run["worktree"].get("path", "")).is_dir():
+                            return self._send(200, {"ok": True, "worktree": run["worktree"], "run": self.engine.enrich_run(run)})
+                        old_ws = run.get("workspace_dir") or ""
+                        wt_meta = create_run_worktree(old_ws, run_id, branch_name=data.get("branch"))
+                        self.engine.invalidate_cli_sessions(run_id, old_ws)
+                        updated = self.engine.storage.update_run(
+                            run_id,
+                            workspace_dir=wt_meta["path"],
+                            worktree_json=json.dumps(wt_meta, ensure_ascii=False),
+                        )
+                        self.engine._emit_run_updated(run_id, "worktree_create")
+                        self.engine.events.publish("workspace_changed", {"run_id": run_id, "workspace_dir": wt_meta["path"]})
+                        return self._send(200, {"ok": True, "worktree": wt_meta, "run": self.engine.enrich_run(updated)})
+                    if wt_action == "merge":
+                        wt_meta = run.get("worktree")
+                        if not wt_meta:
+                            raise ValueError("当前会话未开启隔离 Worktree")
+                        cleanup = bool(data.get("cleanup", True))
+                        res = merge_run_worktree(
+                            wt_meta,
+                            run_id=run_id,
+                            commit_message=data.get("commit_message", ""),
+                            cleanup=cleanup,
+                        )
+                        if res.get("cleaned_up"):
+                            self.engine.invalidate_cli_sessions(run_id, wt_meta.get("path", ""))
+                            updated = self.engine.storage.update_run(
+                                run_id,
+                                workspace_dir=res.get("base_repo") or wt_meta.get("base_repo") or run.get("workspace_dir", ""),
+                                worktree_json="",
+                            )
+                        else:
+                            updated = self.engine.storage.get_run(run_id)
+                        self.engine._emit_run_updated(run_id, "worktree_merge")
+                        self.engine.events.publish("workspace_changed", {"run_id": run_id, "workspace_dir": updated.get("workspace_dir", "")})
+                        return self._send(200, {"ok": True, "result": res, "run": self.engine.enrich_run(updated)})
+                    if wt_action == "remove":
+                        wt_meta = run.get("worktree")
+                        if not wt_meta:
+                            raise ValueError("当前会话未开启隔离 Worktree")
+                        delete_branch = bool(data.get("delete_branch", True))
+                        res = remove_run_worktree(wt_meta, delete_branch=delete_branch, force=True)
+                        self.engine.invalidate_cli_sessions(run_id, wt_meta.get("path", ""))
+                        updated = self.engine.storage.update_run(
+                            run_id,
+                            workspace_dir=res.get("base_repo") or wt_meta.get("base_repo") or run.get("workspace_dir", ""),
+                            worktree_json="",
+                        )
+                        self.engine._emit_run_updated(run_id, "worktree_remove")
+                        self.engine.events.publish("workspace_changed", {"run_id": run_id, "workspace_dir": updated.get("workspace_dir", "")})
+                        return self._send(200, {"ok": True, "result": res, "run": self.engine.enrich_run(updated)})
             if path == "/api/projects":
                 target_path = str(data.get("path", "")).strip()
                 if not target_path:
@@ -737,9 +822,19 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         candidate = (WEB_ROOT / name).resolve()
         if WEB_ROOT not in candidate.parents or not candidate.is_file():
             return self._send(404, {"error": "not found"})
-        content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
-        if content_type.startswith(("text/", "application/javascript")):
-            content_type = f"{content_type}; charset=utf-8"
+        ext = candidate.suffix.lower()
+        if ext in (".js", ".mjs"):
+            content_type = "application/javascript; charset=utf-8"
+        elif ext == ".css":
+            content_type = "text/css; charset=utf-8"
+        elif ext in (".html", ".htm"):
+            content_type = "text/html; charset=utf-8"
+        elif ext == ".svg":
+            content_type = "image/svg+xml"
+        else:
+            content_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+            if content_type.startswith(("text/", "application/javascript")):
+                content_type = f"{content_type}; charset=utf-8"
         return self._send(200, candidate.read_bytes(), content_type)
 
     def log_message(self, fmt, *args):

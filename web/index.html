@@ -224,6 +224,7 @@
             <h2 id="run-title"></h2>
             <span id="status" class="status-pill"></span>
             <span id="header-stats" class="header-stats"></span>
+            <button type="button" id="run-worktree-badge" class="wt-header-badge" hidden></button>
           </div>
           <div class="detail-controls">
             <button id="btn-primary-action" class="btn btn-primary btn-sm" type="button">继续</button>
@@ -415,6 +416,7 @@
 
         <!-- 侧面板 Tab 2: Git 变更 Diff 与隐藏检查点一键回滚 -->
         <div id="sp-pane-diff" class="sp-pane" hidden>
+          <div id="sp-worktree-bar" class="sp-worktree-bar" hidden></div>
           <div class="sp-subbar sp-diff-subbar">
             <select id="sp-diff-select" class="sp-diff-select" title="切换查看当前变更或历史隐藏检查点"></select>
             <button type="button" id="sp-diff-capture" class="sp-mini-btn" title="保存当前工作区为隐藏检查点（不污染 Git 历史）">快照</button>
@@ -1072,6 +1074,6 @@
 
 <div id="toast" class="toast" hidden></div>
 
-<script src="/static/app.js"></script>
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>
