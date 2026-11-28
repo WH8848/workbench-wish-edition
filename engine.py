@@ -697,6 +697,10 @@ class TaskEngine:
         AGY_POOL.invalidate_session(key)
         DSH_POOL.invalidate_session(key)
         GENERIC_ACP_POOL.invalidate_session(key)
+        try:
+            self.storage.clear_cli_session_handles(run_id)
+        except Exception:
+            pass
 
     def list_notices(self):
         with self.queue_lock:
@@ -1500,7 +1504,7 @@ class TaskEngine:
             skills_block = get_enabled_skills_prompt(self.storage, provider_kind=p_kind, workspace_dir=run.get("workspace_dir"))
             perm_mode = self._current_permission_mode()
             perm_hint = PERMISSION_PROMPT_HINTS.get(perm_mode, PERMISSION_PROMPT_HINTS["read_only"])
-            system_prompt = (
+            fresh_system_prompt = (
                 "你是本地 AI 调度台的智能助手，请用清晰、自然、有条理的中文直接帮助用户完成任务。\n"
                 f"当前服务与模型：{pname} / {mname}\n"
                 f"{perm_hint}\n"
@@ -1518,6 +1522,42 @@ class TaskEngine:
                 + (f"\n{skills_block}\n" if skills_block else "")
                 + "\n回答支持使用 Markdown 标题、列表、表格和代码块。"
             )
+            # HTTP API 模式：借鉴 DeepSeek Harness 锁死第 0 条 system prompt 字节不变，
+            # 防止目录文件变化或权限切换导致整段前缀 KV Cache 从第 1 个 token 失效；仅将变更追加在最新用户消息前
+            http_delta_note = ""
+            if p_kind == "http":
+                prefix_handle = self.storage.get_cli_session_handle(run_id, "http_prefix")
+                if (
+                    isinstance(prefix_handle, dict)
+                    and prefix_handle.get("base_system")
+                    and prefix_handle.get("workspace_dir") == str(run.get("workspace_dir") or "").strip()
+                    and prefix_handle.get("model") == str(mname or "")
+                ):
+                    system_prompt = str(prefix_handle["base_system"])
+                    deltas = []
+                    if prefix_handle.get("last_perm_mode") != perm_mode:
+                        deltas.append(f"【权限状态更新】{perm_hint}")
+                    if ws_summary and prefix_handle.get("last_ws_summary") != ws_summary:
+                        deltas.append(f"【工作区目录更新】\n{ws_summary}")
+                    if deltas:
+                        http_delta_note = "\n".join(deltas)
+                        self.storage.save_cli_session_handle(run_id, "http_prefix", {
+                            **prefix_handle,
+                            "last_perm_mode": perm_mode,
+                            "last_ws_summary": ws_summary,
+                        })
+                else:
+                    system_prompt = fresh_system_prompt
+                    self.storage.save_cli_session_handle(run_id, "http_prefix", {
+                        "base_system": fresh_system_prompt,
+                        "workspace_dir": str(run.get("workspace_dir") or "").strip(),
+                        "model": str(mname or ""),
+                        "last_perm_mode": perm_mode,
+                        "last_ws_summary": ws_summary,
+                    })
+            else:
+                system_prompt = fresh_system_prompt
+
             run = self._maybe_auto_compact(run, member, extra_tokens=estimate_tokens(system_prompt))
 
             def _build_direct_payload(cur_run):
@@ -1528,10 +1568,12 @@ class TaskEngine:
                 if ctx_sum:
                     msgs.append({"role": "user", "content": f"以下是此前的早期对话压缩摘要，请作为背景延续：\n\n{ctx_sum}"})
                 imgs = []
+                latest_imgs = []
                 ex_dirs = []
                 real_hist = [m for m in hist if m.get("sender_type") != "system" and int(m["id"]) > until_id]
+                last_user_idx = next((idx for idx in range(len(real_hist) - 1, -1, -1) if real_hist[idx].get("sender_type") == "user"), -1)
                 if real_hist:
-                    for m in real_hist:
+                    for idx, m in enumerate(real_hist):
                         msg_text = m["content"]
                         atts = (m.get("meta") or {}).get("attachments") or []
                         if atts:
@@ -1541,9 +1583,13 @@ class TaskEngine:
                             for im in im_list:
                                 if im not in imgs:
                                     imgs.append(im)
+                                if idx == last_user_idx and im not in latest_imgs:
+                                    latest_imgs.append(im)
                             for d in d_list:
                                 if d not in ex_dirs:
                                     ex_dirs.append(d)
+                        if idx == last_user_idx and http_delta_note:
+                            msg_text = f"{http_delta_note}\n\n{msg_text}"
                         msgs.append({
                             "role": "user" if m["sender_type"] == "user" else "assistant",
                             "content": msg_text,
@@ -1554,11 +1600,17 @@ class TaskEngine:
                         "content": f"请帮我完成这个任务：\n{cur_run['goal']}"
                         + (f"\n\n要求/验收标准：{cur_run['acceptance']}" if cur_run.get("acceptance") else ""),
                     })
+                ws_clean = str(cur_run.get("workspace_dir") or "").strip()
+                handle_key = f"{p_kind}:{ws_clean}"
                 req = self._request(cur_run, phase, member, attempt_no)
                 req["messages"] = msgs
                 req["images"] = imgs
+                req["latest_images"] = latest_imgs
                 req["extra_dirs"] = ex_dirs
-                req["session_key"] = f"run:{run_id}:direct:{str(cur_run.get('workspace_dir') or '').strip()}"
+                req["session_key"] = f"run:{run_id}:direct:{ws_clean}"
+                if p_kind in ("codex_cli", "gemini_cli", "dsh_cli", "acp_cli"):
+                    req["persisted_session"] = self.storage.get_cli_session_handle(run_id, handle_key)
+                    req["on_session_update"] = lambda meta, rid=run_id, hk=handle_key: self.storage.save_cli_session_handle(rid, hk, meta)
                 preview = next((m["content"][:28] for m in reversed(real_hist) if m.get("sender_type") == "user"), cur_run["title"][:28])
                 return req, preview
 

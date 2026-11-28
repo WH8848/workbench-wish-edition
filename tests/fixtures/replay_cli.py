@@ -53,6 +53,9 @@ def run_codex(log_path):
             thread_counter += 1
             tid = f"codex_thread_{thread_counter}"
             _send({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": tid}, "threadId": tid}})
+        elif method == "thread/resume":
+            tid = params.get("threadId") or f"codex_thread_{max(1, thread_counter)}"
+            _send({"jsonrpc": "2.0", "id": req_id, "result": {"thread": {"id": tid}, "threadId": tid}})
         elif method == "turn/start":
             tid = params.get("threadId") or f"codex_thread_{max(1, thread_counter)}"
             tcfg = cfg["turns"][min(turn_idx, len(cfg["turns"]) - 1)]
@@ -85,6 +88,9 @@ def run_acp(mode, log_path):
             _send({"jsonrpc": "2.0", "id": req_id, "result": cfg["initialize"]})
         elif method == "session/new":
             _send({"jsonrpc": "2.0", "id": req_id, "result": cfg["session_new"]})
+        elif method in ("session/resume", "session/load"):
+            sid = params.get("sessionId") or cfg["session_new"]["sessionId"]
+            _send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid, "models": cfg["session_new"].get("models")}})
         elif method in ("session/set_model", "session/set_config_option"):
             _send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
         elif method == "session/prompt":

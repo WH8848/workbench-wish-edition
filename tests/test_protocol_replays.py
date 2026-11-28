@@ -292,6 +292,173 @@ class ProtocolReplayAndMaintenanceTests(unittest.TestCase):
             server.engine.shutdown()
             server.server_close()
 
+    def test_prompt_cache_optimizations_no_image_resend_resume_and_usage_accounting(self):
+        # 1. Verify ACP cachedReadTokens uncached-input accounting & no old image resend on reused turn
+        png_path = self.tmp_path / "shot.png"
+        png_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+        log_agy = self.tmp_path / "agy_cache.jsonl"
+        persisted = {}
+        pool1 = AgyAcpPool()
+        try:
+            with _replay_subprocess("agy", log_agy):
+                pool1.complete_turn(
+                    "fake_agy",
+                    messages=[{"role": "user", "content": "看图"}],
+                    model="gemini-4-argon-high",
+                    workspace_dir=str(self.tmp_path),
+                    images=[str(png_path)],
+                    latest_images=[str(png_path)],
+                    session_key="run:901:direct",
+                    permission_mode="read_only",
+                    on_session_update=lambda m: persisted.update(m),
+                )
+                self.assertEqual(persisted.get("external_id"), "agy_sess_1")
+
+                res2 = pool1.complete_turn(
+                    "fake_agy",
+                    messages=[
+                        {"role": "user", "content": "看图"},
+                        {"role": "assistant", "content": "好的"},
+                        {"role": "user", "content": "追问文字"},
+                    ],
+                    model="gemini-4-argon-high",
+                    workspace_dir=str(self.tmp_path),
+                    images=[str(png_path)],
+                    latest_images=[],
+                    session_key="run:901:direct",
+                    permission_mode="read_only",
+                    on_session_update=lambda m: persisted.update(m),
+                )
+                norm = providers_mod.normalize_usage(res2["usage"])
+                self.assertEqual(norm["uncached_input_tokens"], 150)
+                self.assertEqual(norm["cached_tokens"], 11900)
+                self.assertEqual(norm["input_tokens"], 12050)
+                self.assertEqual(norm["total_tokens"], 12160)
+        finally:
+            pool1.shutdown()
+
+        rec_agy = [r["msg"] for r in _read_recorded(log_agy)]
+        prompts = [m for m in rec_agy if m.get("method") == "session/prompt"]
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(any(b.get("type") == "image" for b in prompts[0]["params"]["prompt"]))
+        # Reused turn must NOT resend historical image when latest_images is empty
+        self.assertFalse(any(b.get("type") == "image" for b in prompts[1]["params"]["prompt"]))
+
+        # 2. Simulate process restart: brand-new AgyAcpPool resumes via session/resume using persisted_session
+        log_agy_restart = self.tmp_path / "agy_restart.jsonl"
+        pool2 = AgyAcpPool()
+        try:
+            with _replay_subprocess("agy", log_agy_restart):
+                pool2.complete_turn(
+                    "fake_agy",
+                    messages=[
+                        {"role": "user", "content": "看图"},
+                        {"role": "assistant", "content": "好的"},
+                        {"role": "user", "content": "追问文字"},
+                        {"role": "assistant", "content": "完成"},
+                        {"role": "user", "content": "重启后继续追问"},
+                    ],
+                    model="gemini-4-argon-high",
+                    workspace_dir=str(self.tmp_path),
+                    images=[str(png_path)],
+                    latest_images=[],
+                    session_key="run:901:direct",
+                    permission_mode="read_only",
+                    persisted_session=dict(persisted),
+                )
+        finally:
+            pool2.shutdown()
+
+        rec_restart = [r["msg"] for r in _read_recorded(log_agy_restart)]
+        self.assertTrue(any(m.get("method") == "session/resume" for m in rec_restart))
+        self.assertFalse(any(m.get("method") == "session/new" for m in rec_restart))
+
+        # 3. Simulate process restart for Codex: brand-new CodexAppServerPool resumes via thread/resume
+        log_codex_restart = self.tmp_path / "codex_restart.jsonl"
+        cpool = CodexAppServerPool()
+        try:
+            with _replay_subprocess("codex", log_codex_restart):
+                cpool.complete_turn(
+                    "fake_codex",
+                    messages=[
+                        {"role": "user", "content": "首轮"},
+                        {"role": "assistant", "content": "答复"},
+                        {"role": "user", "content": "重启后继续"},
+                    ],
+                    model="gpt-6-astra",
+                    workspace_dir=str(self.tmp_path),
+                    images=[str(png_path)],
+                    latest_images=[],
+                    session_key="run:902:direct",
+                    permission_mode="read_only",
+                    persisted_session={
+                        "external_id": "codex_thread_99",
+                        "workspace_dir": str(self.tmp_path),
+                        "permission_mode": "read_only",
+                        "synced_count": 2,
+                    },
+                )
+        finally:
+            cpool.shutdown()
+
+        rec_codex = [r["msg"] for r in _read_recorded(log_codex_restart)]
+        self.assertTrue(any(m.get("method") == "thread/resume" and m["params"]["threadId"] == "codex_thread_99" for m in rec_codex))
+        self.assertFalse(any(m.get("method") == "thread/start" for m in rec_codex))
+        turn_start = next(m for m in rec_codex if m.get("method") == "turn/start")
+        self.assertFalse(any(it.get("type") == "localImage" for it in turn_start["params"]["input"]))
+
+        # 4. Verify HTTP mode freezes system prompt byte-for-byte across turns even when workspace/permission changes
+        import engine as engine_mod
+        from storage import Storage
+
+        ws_dir = self.tmp_path / "http_ws"
+        ws_dir.mkdir()
+        (ws_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+        st_db = Storage(str(self.tmp_path / "http_prefix.db"))
+        eng = engine_mod.TaskEngine(st_db)
+        captured_requests = []
+
+        class _FakeHttpProvider:
+            kind = "http"
+            name = "FakeHTTP"
+
+            def complete(self, req, on_event=None):
+                captured_requests.append(req["messages"])
+                return {
+                    "content": f"reply #{len(captured_requests)}",
+                    "usage": {"input_tokens": 1000, "cached_tokens": 800, "output_tokens": 20, "total_tokens": 1020},
+                }
+
+        try:
+            run_id = eng.create_run({
+                "title": "前缀缓存测试",
+                "goal": "第一问",
+                "mode": "direct",
+                "workspace_dir": str(ws_dir),
+                "members": [{"id": "assistant", "role": "执行", "service": "http", "model": "deepseek-flash", "provider_name": "DeepSeek"}],
+            })
+            st_db.add_message(run_id, "user", "我", "第一问")
+            with mock.patch.object(engine_mod, "provider_for", return_value=_FakeHttpProvider()):
+                eng._direct(run_id)
+                # Mutate workspace files & permission mode before turn 2
+                (ws_dir / "new_file.py").write_text("y = 2\n", encoding="utf-8")
+                st_db.set_config("ui_prefs", {"permission_mode": "workspace_write"})
+                st_db.add_message(run_id, "user", "我", "第二问")
+                eng._direct(run_id)
+
+            self.assertEqual(len(captured_requests), 2)
+            # System prompt (message 0) MUST remain byte-for-byte identical to preserve KV prefix cache
+            self.assertEqual(captured_requests[0][0]["content"], captured_requests[1][0]["content"])
+            # Workspace & permission deltas should be appended to the latest user message instead
+            self.assertIn("权限状态更新", captured_requests[1][-1]["content"])
+            self.assertIn("工作区目录更新", captured_requests[1][-1]["content"])
+            run_obj = st_db.get_run(run_id)
+            self.assertEqual(run_obj["stats"]["tokens"]["latest_cache_hit_pct"], 80)
+        finally:
+            eng.shutdown()
+            st_db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

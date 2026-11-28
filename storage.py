@@ -230,6 +230,7 @@ class Storage:
             ("runs", "context_summary", "TEXT NOT NULL DEFAULT ''"),
             ("runs", "summary_until_msg_id", "INTEGER NOT NULL DEFAULT 0"),
             ("runs", "worktree_json", "TEXT NOT NULL DEFAULT ''"),
+            ("runs", "cli_sessions_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("messages", "meta_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("attempts", "provider_name", "TEXT NOT NULL DEFAULT ''"),
             ("attempts", "model_name", "TEXT NOT NULL DEFAULT ''"),
@@ -269,7 +270,45 @@ class Storage:
             d["worktree"] = wt if isinstance(wt, dict) and wt.get("active") else None
         except Exception:
             d["worktree"] = None
+        d.pop("cli_sessions_json", None)
         return d
+
+    def get_cli_session_handle(self, run_id, handle_key):
+        with self.lock:
+            row = self.conn.execute("SELECT cli_sessions_json FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not row:
+                return None
+            try:
+                data = json.loads(row["cli_sessions_json"] or "{}")
+            except Exception:
+                return None
+            if not isinstance(data, dict):
+                return None
+            val = data.get(str(handle_key))
+            return dict(val) if isinstance(val, dict) else None
+
+    def save_cli_session_handle(self, run_id, handle_key, handle_dict):
+        with self.lock:
+            row = self.conn.execute("SELECT cli_sessions_json FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not row:
+                return
+            try:
+                data = json.loads(row["cli_sessions_json"] or "{}")
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            data[str(handle_key)] = dict(handle_dict)
+            self.conn.execute(
+                "UPDATE runs SET cli_sessions_json=? WHERE id=?",
+                (json.dumps(data, ensure_ascii=False), run_id),
+            )
+            self.conn.commit()
+
+    def clear_cli_session_handles(self, run_id):
+        with self.lock:
+            self.conn.execute("UPDATE runs SET cli_sessions_json='{}' WHERE id=?", (run_id,))
+            self.conn.commit()
 
     def _project_dict(self, row):
         if not row:
@@ -416,6 +455,9 @@ class Storage:
                     tot_tokens = int(result["total_tokens"])
 
                 cache_hit_pct = int(round(tot_cached / tot_input * 100)) if tot_input > 0 else None
+                latest_cache_hit_pct = (
+                    int(round(latest_input_cached / latest_input * 100)) if latest_input > 0 else None
+                )
                 if model_duration_ms > 0:
                     tps_basis = tot_output if tot_output > 0 else tot_tokens
                     tps = int(round(tps_basis / (model_duration_ms / 1000.0))) if tps_basis > 0 else 0
@@ -500,6 +542,7 @@ class Storage:
                         "output": tot_output,
                         "reasoning": tot_reasoning,
                         "cache_hit_pct": cache_hit_pct,
+                        "latest_cache_hit_pct": latest_cache_hit_pct,
                     },
                     "context": {
                         "used": used_tokens,

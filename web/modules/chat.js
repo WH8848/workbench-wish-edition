@@ -354,7 +354,13 @@ export function renderStatsPopoverContent(tab, run) {
       </div>
     `;
   } else if (tab === "tokens") {
-    const cacheText = t.cache_hit_pct != null ? `${t.cache_hit_pct}%` : "—";
+    const latestPct = t.latest_cache_hit_pct;
+    let cacheText = "—";
+    if (t.cache_hit_pct != null) {
+      cacheText = latestPct != null && latestPct !== t.cache_hit_pct
+        ? `累计 ${t.cache_hit_pct}%（本轮 ${latestPct}%）`
+        : `${t.cache_hit_pct}%`;
+    }
     const hasDetail = Number(t.input || 0) > 0 || Number(t.output || 0) > 0;
     const reasonRow = Number(t.reasoning || 0) > 0
       ? `<div class="sp-row"><span class="sp-label">思考推理</span><span class="sp-val">${escapeHtml(formatNumTok(t.reasoning))}</span></div>`

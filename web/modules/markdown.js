@@ -33,6 +33,11 @@ export function renderInline(text) {
   out = out.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
   out = out.replace(/`([^`\n]+)`/g, '<code class="inline-code">$1</code>');
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a class="msg-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  out = out.replace(/\[([^\]]+)\]\((file:\/\/[^\n)]+)\)/gi, (_m, label, uri) => {
+    let tip = uri;
+    try { tip = decodeURIComponent(uri); } catch (_) {}
+    return `<a class="msg-file-link" href="#" data-file-uri="${uri}" title="点击预览或打开：${tip}">${label}</a>`;
+  });
   out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
   return out;

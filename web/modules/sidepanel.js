@@ -926,4 +926,53 @@ export function initSidePanel() {
   bindSwapDrag($("#sp-drag-head"), true);
   bindSwapDrag($(".detail-header"), false);
   applySidePanelState(false);
+
+  if (!document._msgFileLinkBound) {
+    document._msgFileLinkBound = true;
+    document.addEventListener("click", (e) => {
+      const a = e.target?.closest?.("a.msg-file-link[data-file-uri]");
+      if (!a) return;
+      e.preventDefault();
+      openLocalFileLink(a.dataset.fileUri || "");
+    });
+  }
+}
+
+export async function openLocalFileLink(rawUri) {
+  if (!rawUri) return;
+  let cleaned = String(rawUri).trim().replace(/#.*$/, "");
+  try { cleaned = decodeURIComponent(cleaned); } catch (_) {}
+  if (/^file:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^file:\/+/i, "");
+    // Windows 盘符路径（E:/...），POSIX 路径补回前导斜杠
+    if (!/^[a-zA-Z]:[\\/]/.test(cleaned)) cleaned = "/" + cleaned;
+  }
+  const norm = cleaned.replace(/\\/g, "/");
+  const ctx = getSidePanelWorkspace();
+  const wsNorm = String(ctx.dir || "").replace(/\\/g, "/").replace(/\/+$/, "");
+
+  // 若目标位于当前工作区内，直接打开侧栏「文件」预览
+  if (wsNorm && norm.toLowerCase().startsWith((wsNorm + "/").toLowerCase())) {
+    const rel = norm.slice(wsNorm.length + 1);
+    if (rel) {
+      setSidePanelOpen(true);
+      setSidePanelTab("files");
+      state.sidePanelFiles.dir = ctx.dir;
+      state.sidePanelFiles.projectId = ctx.projectId;
+      try {
+        await loadSidePanelPreview(rel, null);
+        return;
+      } catch (_) {}
+    }
+  }
+
+  // 否则交由本机系统安全打开/在资源管理器中定位
+  try {
+    await api("/api/system/open-path", {
+      method: "POST",
+      body: JSON.stringify({ path: cleaned }),
+    });
+  } catch (err) {
+    showToast(`无法打开路径：${err.message}`, 2400);
+  }
 }

@@ -905,6 +905,21 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 if hasattr(os, "startfile"):
                     os.startfile(str(log_dir))
                 return self._send(200, {"ok": True, "path": str(log_dir)})
+            if path == "/api/system/open-path":
+                raw_p = str(data.get("path") or "").strip()
+                if not raw_p:
+                    raise ValueError("缺少路径")
+                target = Path(os.path.normpath(raw_p)).resolve()
+                if not target.exists():
+                    return self._send(404, {"error": f"路径不存在：{target}"})
+                # 对可执行脚本/程序仅在资源管理器中选中定位，避免误直接执行
+                dangerous_exts = {".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".com"}
+                if os.name == "nt":
+                    if target.is_file() and target.suffix.lower() in dangerous_exts:
+                        subprocess.Popen(["explorer.exe", f"/select,{target}"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    else:
+                        os.startfile(str(target))
+                return self._send(200, {"ok": True, "path": str(target)})
             if path == "/api/system/db/maintain":
                 res = self.engine.storage.maintain_db(vacuum=bool(data.get("vacuum", True)))
                 _LOG.info("SQLite maintenance completed: integrity=%s reclaimed=%s", res.get("integrity"), res.get("reclaimed_bytes"))

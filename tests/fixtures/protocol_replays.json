@@ -47,6 +47,10 @@
     "initialize": {
       "protocolVersion": 1,
       "agentCapabilities": {
+        "loadSession": true,
+        "sessionCapabilities": {
+          "resume": {}
+        },
         "_meta": {
           "antigravity": {
             "systemPrompt": { "append": true }
@@ -92,7 +96,7 @@
         ],
         "permission_requests": [],
         "after_updates": [],
-        "usage": { "inputTokens": 120, "outputTokens": 40, "totalTokens": 160 }
+        "usage": { "inputTokens": 150, "cachedReadTokens": 11900, "outputTokens": 80, "thoughtTokens": 30, "totalTokens": 12160 }
       }
     ]
   },

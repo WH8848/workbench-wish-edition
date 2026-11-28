@@ -132,6 +132,45 @@ def _no_window_flags():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def _normalize_acp_usage(u):
+    """Normalize ACP usage dict, distinguishing uncached vs inclusive inputTokens automatically."""
+    if not isinstance(u, dict) or not u:
+        return {}
+    in_tok = int(u.get("inputTokens") or u.get("input_tokens") or 0)
+    cached = int(u.get("cachedReadTokens") or u.get("cached_read_tokens") or u.get("cachedTokens") or 0)
+    out_tok = int(u.get("outputTokens") or u.get("output_tokens") or 0)
+    reason_tok = int(u.get("thoughtTokens") or u.get("thought_tokens") or u.get("reasoningTokens") or 0)
+    total_tok = int(u.get("totalTokens") or u.get("total_tokens") or 0)
+
+    # ACP 协议（如 Antigravity / OpenCode / DeepSeek）中 inputTokens 往往为未缓存输入，
+    # totalTokens ≈ inputTokens + cachedReadTokens + outputTokens (+ thoughtTokens)
+    if cached > 0 and total_tok > 0:
+        err_excl = min(
+            abs((in_tok + cached + out_tok) - total_tok),
+            abs((in_tok + cached + out_tok + reason_tok) - total_tok),
+        )
+        err_incl = min(
+            abs((in_tok + out_tok) - total_tok),
+            abs((in_tok + out_tok + reason_tok) - total_tok),
+        )
+        if err_excl < err_incl:
+            return {
+                "input_tokens": in_tok + cached,
+                "uncached_input_tokens": in_tok,
+                "cached_input_tokens": cached,
+                "output_tokens": out_tok,
+                "reasoning_tokens": reason_tok,
+                "total_tokens": total_tok,
+            }
+    return {
+        "input_tokens": in_tok,
+        "cached_input_tokens": cached,
+        "output_tokens": out_tok,
+        "reasoning_tokens": reason_tok,
+        "total_tokens": total_tok,
+    }
+
+
 class JsonRpcError(Exception):
     def __init__(self, code, message, data=None):
         super().__init__(str(message or f"JSON-RPC error {code}"))
@@ -492,11 +531,14 @@ class CodexAppServerPool:
         effort="",
         workspace_dir="",
         images=None,
+        latest_images=None,
         session_key=None,
         run_id=None,
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
+        persisted_session=None,
+        on_session_update=None,
         timeout=180.0,
         on_event=None,
     ):
@@ -525,13 +567,49 @@ class CodexAppServerPool:
                 ):
                     reused = dict(cand)
 
+        if (
+            reused is None
+            and session_key
+            and not ephemeral
+            and isinstance(persisted_session, dict)
+            and persisted_session.get("external_id")
+            and persisted_session.get("workspace_dir") == cwd
+            and persisted_session.get("permission_mode") == perm_mode
+            and len(conv_msgs) > int(persisted_session.get("synced_count", 0))
+            and conv_msgs
+            and conv_msgs[-1].get("role") == "user"
+        ):
+            try:
+                resumed = rpc.send_request(
+                    "thread/resume",
+                    {"threadId": str(persisted_session["external_id"]), "cwd": cwd},
+                    timeout=15.0,
+                )
+                r_thread = resumed.get("thread") if isinstance(resumed, dict) else None
+                resumed_id = str(
+                    (r_thread.get("id") if isinstance(r_thread, dict) else None)
+                    or (resumed.get("threadId") if isinstance(resumed, dict) else None)
+                    or persisted_session["external_id"]
+                )
+                if resumed_id:
+                    reused = {
+                        "thread_id": resumed_id,
+                        "synced_count": int(persisted_session.get("synced_count", 0)),
+                        "workspace_dir": cwd,
+                        "permission_mode": perm_mode,
+                    }
+                    _LOG.info("Resumed persisted Codex thread %s for %s", resumed_id, session_key)
+            except Exception as exc:
+                _LOG.info("Codex thread/resume fallback to thread/start: %s", exc)
+
         if on_event:
             on_event({"type": "phase", "phase": "连接模型" if not reused else "读取上下文"})
 
         if reused:
             thread_id = reused["thread_id"]
             prompt_text = str(conv_msgs[-1].get("content") or "").strip()
-            send_images = list(images or [])
+            # 复用/恢复会话时只传本轮最新用户消息附带的图片，绝不重传历史旧截图
+            send_images = list(latest_images if latest_images is not None else [])
         else:
             start_params = {
                 "cwd": cwd,
@@ -760,14 +838,21 @@ class CodexAppServerPool:
                 raise RuntimeError(turn_error)
 
             if session_key and not ephemeral:
+                saved_meta = {
+                    "thread_id": thread_id,
+                    "external_id": thread_id,
+                    "synced_count": len(conv_msgs) + 1,
+                    "workspace_dir": cwd,
+                    "permission_mode": perm_mode,
+                }
                 with self._lock:
                     # +1 accounts for the assistant reply that engine will store right after
-                    self._threads[session_key] = {
-                        "thread_id": thread_id,
-                        "synced_count": len(conv_msgs) + 1,
-                        "workspace_dir": cwd,
-                        "permission_mode": perm_mode,
-                    }
+                    self._threads[session_key] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
 
             reasoning = "".join(reasoning_parts).strip()
             out = {"content": content, "usage": usage, "trace": trace}
@@ -956,11 +1041,14 @@ class AgyAcpPool:
         workspace_dir="",
         extra_dirs=None,
         images=None,
+        latest_images=None,
         session_key=None,
         run_id=None,
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
+        persisted_session=None,
+        on_session_update=None,
         timeout=180.0,
         on_event=None,
     ):
@@ -987,6 +1075,52 @@ class AgyAcpPool:
                 ):
                     reused = dict(cand)
 
+        if (
+            reused is None
+            and session_key
+            and not ephemeral
+            and isinstance(persisted_session, dict)
+            and persisted_session.get("external_id")
+            and persisted_session.get("workspace_dir") == cwd
+            and len(conv_msgs) > int(persisted_session.get("synced_count", 0))
+            and conv_msgs
+            and conv_msgs[-1].get("role") == "user"
+        ):
+            caps = init_res.get("agentCapabilities") if isinstance(init_res, dict) else {}
+            sess_caps = caps.get("sessionCapabilities") if isinstance(caps, dict) else {}
+            can_resume = isinstance(sess_caps, dict) and sess_caps.get("resume") is not None
+            can_load = bool(isinstance(caps, dict) and caps.get("loadSession"))
+            resume_methods = []
+            if can_resume:
+                resume_methods.append("session/resume")
+            if can_load:
+                resume_methods.append("session/load")
+            valid_extra = [str(d) for d in (extra_dirs or []) if d and Path(d).is_dir() and str(d) != cwd]
+            for r_method in resume_methods:
+                try:
+                    r_params = {
+                        "sessionId": str(persisted_session["external_id"]),
+                        "cwd": cwd,
+                        "mcpServers": [],
+                    }
+                    if valid_extra:
+                        r_params["additionalDirectories"] = valid_extra
+                    resumed = rpc.send_request(r_method, r_params, timeout=20.0)
+                    resumed_id = str((resumed or {}).get("sessionId") or persisted_session["external_id"])
+                    resumed_model = str(persisted_session.get("model") or "")
+                    if isinstance(resumed, dict) and isinstance(resumed.get("models"), dict) and resumed["models"].get("currentModelId"):
+                        resumed_model = str(resumed["models"]["currentModelId"])
+                    reused = {
+                        "session_id": resumed_id,
+                        "synced_count": int(persisted_session.get("synced_count", 0)),
+                        "workspace_dir": cwd,
+                        "model": resumed_model,
+                    }
+                    _LOG.info("Resumed persisted Antigravity ACP session %s via %s", resumed_id, r_method)
+                    break
+                except Exception as exc:
+                    _LOG.info("Antigravity %s fallback: %s", r_method, exc)
+
         if on_event:
             on_event({"type": "phase", "phase": "连接模型" if not reused else "读取上下文"})
 
@@ -994,6 +1128,7 @@ class AgyAcpPool:
             session_id = reused["session_id"]
             current_model = reused.get("model") or ""
             prompt_text = str(conv_msgs[-1].get("content") or "").strip()
+            send_images = list(latest_images if latest_images is not None else [])
         else:
             new_params = {
                 "cwd": cwd,
@@ -1028,6 +1163,7 @@ class AgyAcpPool:
                     if txt:
                         blocks.append(f"【{role_map.get(m.get('role'), m.get('role', '用户'))}】\n{txt}")
                 prompt_text = "\n\n".join(blocks)
+            send_images = list(images or [])
 
         desired_model = str(model or "").strip()
         if desired_model and desired_model.lower() not in ("auto", "default") and desired_model != current_model:
@@ -1043,7 +1179,7 @@ class AgyAcpPool:
                 pass
 
         prompt_blocks = [{"type": "text", "text": prompt_text or "请开始处理"}]
-        for img_path in (images or [])[:6]:
+        for img_path in send_images[:6]:
             if img_path and Path(img_path).is_file():
                 p_obj = Path(img_path)
                 try:
@@ -1159,25 +1295,23 @@ class AgyAcpPool:
                 )
                 if isinstance(resp2, dict) and resp2.get("usage"):
                     resp = resp2
-            usage = {}
-            if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
-                u = resp["usage"]
-                usage = {
-                    "input_tokens": int(u.get("inputTokens") or u.get("input_tokens") or 0),
-                    "cached_input_tokens": int(u.get("cachedReadTokens") or u.get("cached_read_tokens") or 0),
-                    "output_tokens": int(u.get("outputTokens") or u.get("output_tokens") or 0),
-                    "reasoning_tokens": int(u.get("thoughtTokens") or u.get("thought_tokens") or 0),
-                    "total_tokens": int(u.get("totalTokens") or u.get("total_tokens") or 0),
-                }
+            usage = _normalize_acp_usage(resp.get("usage")) if isinstance(resp, dict) else {}
 
             if session_key and not ephemeral:
+                saved_meta = {
+                    "session_id": session_id,
+                    "external_id": session_id,
+                    "synced_count": len(conv_msgs) + 1,
+                    "workspace_dir": cwd,
+                    "model": current_model,
+                }
                 with self._lock:
-                    self._sessions[session_key] = {
-                        "session_id": session_id,
-                        "synced_count": len(conv_msgs) + 1,
-                        "workspace_dir": cwd,
-                        "model": current_model,
-                    }
+                    self._sessions[session_key] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
 
             _flush_thought_step()
             content = "".join(content_parts).strip()
@@ -1810,6 +1944,8 @@ class GenericAcpPool:
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
+        persisted_session=None,
+        on_session_update=None,
         timeout=180.0,
         on_event=None,
     ):
@@ -1835,6 +1971,35 @@ class GenericAcpPool:
                     and conv_msgs[-1].get("role") == "user"
                 ):
                     reused = dict(cand)
+
+        if (
+            reused is None
+            and session_key
+            and not ephemeral
+            and isinstance(persisted_session, dict)
+            and persisted_session.get("external_id")
+            and persisted_session.get("workspace_dir") == cwd
+            and len(conv_msgs) > int(persisted_session.get("synced_count", 0))
+            and conv_msgs
+            and conv_msgs[-1].get("role") == "user"
+        ):
+            for r_method in ("session/resume", "session/load"):
+                try:
+                    resumed = rpc.send_request(
+                        r_method,
+                        {"sessionId": str(persisted_session["external_id"]), "cwd": cwd, "mcpServers": []},
+                        timeout=20.0,
+                    )
+                    resumed_id = str((resumed or {}).get("sessionId") or persisted_session["external_id"])
+                    reused = {
+                        "session_id": resumed_id,
+                        "synced_count": int(persisted_session.get("synced_count", 0)),
+                        "workspace_dir": cwd,
+                    }
+                    _LOG.info("Resumed persisted generic ACP session %s via %s", resumed_id, r_method)
+                    break
+                except Exception:
+                    continue
 
         if on_event:
             on_event({"type": "phase", "phase": "连接模型" if not reused else "读取上下文"})
@@ -1939,21 +2104,21 @@ class GenericAcpPool:
                 idle_timeout=idle_limit,
                 get_last_activity=lambda: self._last_activity.get(session_id, time.monotonic()),
             )
-            usage = {}
-            if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
-                u = resp["usage"]
-                usage = {
-                    "input_tokens": int(u.get("inputTokens") or u.get("input_tokens") or 0),
-                    "output_tokens": int(u.get("outputTokens") or u.get("output_tokens") or 0),
-                    "total_tokens": int(u.get("totalTokens") or u.get("total_tokens") or 0),
-                }
+            usage = _normalize_acp_usage(resp.get("usage")) if isinstance(resp, dict) else {}
             if session_key and not ephemeral:
+                saved_meta = {
+                    "session_id": session_id,
+                    "external_id": session_id,
+                    "synced_count": len(conv_msgs) + 1,
+                    "workspace_dir": cwd,
+                }
                 with self._lock:
-                    self._sessions[(cmd_key, session_key)] = {
-                        "session_id": session_id,
-                        "synced_count": len(conv_msgs) + 1,
-                        "workspace_dir": cwd,
-                    }
+                    self._sessions[(cmd_key, session_key)] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
             _flush_thought()
             out = {"content": "".join(content_parts).strip(), "usage": usage, "trace": trace}
             reasoning = "".join(reasoning_parts).strip()
