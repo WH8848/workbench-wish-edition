@@ -360,6 +360,7 @@ class CodexAppServerPool:
         self._routing_ready = threading.Event()
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # thread_id -> queue.Queue
+        self._active_runs = {}  # run_id -> (thread_id, turn_id, ev_q)
 
     def _ensure_started(self, binary):
         with self._lock:
@@ -447,6 +448,28 @@ class CodexAppServerPool:
             return res["rateLimits"]
         return None
 
+    def cancel_run(self, run_id):
+        if run_id is None:
+            return
+        with self._listeners_lock:
+            active = self._active_runs.pop(int(run_id), None)
+        if not active:
+            return
+        tid, turn_id, ev_q = active
+        rpc = self._rpc
+        if rpc is not None and rpc.alive and tid:
+            try:
+                params = {"threadId": tid}
+                if turn_id:
+                    params["turnId"] = turn_id
+                rpc.send_notification("turn/interrupt", params)
+            except Exception:
+                pass
+        try:
+            ev_q.put_nowait(("__cancelled__", {}))
+        except Exception:
+            pass
+
     def invalidate_session(self, session_key):
         with self._lock:
             self._threads.pop(session_key, None)
@@ -461,6 +484,7 @@ class CodexAppServerPool:
         workspace_dir="",
         images=None,
         session_key=None,
+        run_id=None,
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
@@ -576,6 +600,9 @@ class CodexAppServerPool:
                 or (turn_res.get("turnId") if isinstance(turn_res, dict) else "")
                 or ""
             )
+            if run_id is not None:
+                with self._listeners_lock:
+                    self._active_runs[int(run_id)] = (thread_id, active_turn_id, ev_q)
 
             started_at = time.monotonic()
             last_activity = started_at
@@ -598,6 +625,8 @@ class CodexAppServerPool:
                 if not isinstance(params, dict):
                     params = {}
 
+                if method == "__cancelled__":
+                    raise RuntimeError("任务已被用户中止")
                 if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
                     delta = str(params.get("delta") or "")
                     if delta:
@@ -730,6 +759,8 @@ class CodexAppServerPool:
         finally:
             with self._listeners_lock:
                 self._listeners.pop(thread_id, None)
+                if run_id is not None:
+                    self._active_runs.pop(int(run_id), None)
 
     def shutdown(self):
         with self._lock:
@@ -753,6 +784,7 @@ class AgyAcpPool:
         self._tool_call_meta = {}  # toolCallId -> {"title", "kind", "rawInput"}
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # session_id -> callback(update_dict)
+        self._active_runs = {}  # run_id -> session_id
 
     def _ensure_started(self, binary):
         with self._lock:
@@ -865,6 +897,18 @@ class AgyAcpPool:
             return
         rpc.send_response(req_id, error={"code": -32601, "message": f"Unsupported client method: {method}"})
 
+    def cancel_run(self, run_id):
+        if run_id is None:
+            return
+        with self._listeners_lock:
+            sid = self._active_runs.pop(int(run_id), None)
+        rpc = self._rpc
+        if sid and rpc is not None and rpc.alive:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": sid})
+            except Exception:
+                pass
+
     def invalidate_session(self, session_key):
         with self._lock:
             self._sessions.pop(session_key, None)
@@ -879,6 +923,7 @@ class AgyAcpPool:
         extra_dirs=None,
         images=None,
         session_key=None,
+        run_id=None,
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
@@ -1052,6 +1097,8 @@ class AgyAcpPool:
         self._last_activity[session_id] = time.monotonic()
         with self._listeners_lock:
             self._listeners[session_id] = _on_update
+            if run_id is not None:
+                self._active_runs[int(run_id)] = session_id
 
         idle_limit = max(240.0, float(timeout))
         max_total = max(1800.0, idle_limit * 5.0)
@@ -1125,6 +1172,8 @@ class AgyAcpPool:
         finally:
             with self._listeners_lock:
                 self._listeners.pop(session_id, None)
+                if run_id is not None:
+                    self._active_runs.pop(int(run_id), None)
             self._last_activity.pop(session_id, None)
 
     def shutdown(self):
@@ -1148,6 +1197,7 @@ class DshAcpPool:
         self._tool_call_meta = {}  # toolCallId -> {"title", "kind", "rawInput"}
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # session_id -> callback(update_dict)
+        self._active_runs = {}  # run_id -> session_id
 
     def _ensure_started(self, binary):
         with self._lock:
@@ -1299,6 +1349,18 @@ class DshAcpPool:
             return scored[0][1]
         return ""
 
+    def cancel_run(self, run_id):
+        if run_id is None:
+            return
+        with self._listeners_lock:
+            sid = self._active_runs.pop(int(run_id), None)
+        rpc = self._rpc
+        if sid and rpc is not None and rpc.alive:
+            try:
+                rpc.send_notification("session/cancel", {"sessionId": sid})
+            except Exception:
+                pass
+
     def invalidate_session(self, session_key):
         with self._lock:
             self._sessions.pop(session_key, None)
@@ -1311,6 +1373,7 @@ class DshAcpPool:
         model="deepseek-flash",
         workspace_dir="",
         session_key=None,
+        run_id=None,
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
@@ -1481,6 +1544,8 @@ class DshAcpPool:
         self._last_activity[session_id] = time.monotonic()
         with self._listeners_lock:
             self._listeners[session_id] = _on_update
+            if run_id is not None:
+                self._active_runs[int(run_id)] = session_id
 
         idle_limit = max(240.0, float(timeout))
         max_total = max(1800.0, idle_limit * 5.0)
@@ -1558,6 +1623,8 @@ class DshAcpPool:
         finally:
             with self._listeners_lock:
                 self._listeners.pop(session_id, None)
+                if run_id is not None:
+                    self._active_runs.pop(int(run_id), None)
             self._last_activity.pop(session_id, None)
 
     def shutdown(self):

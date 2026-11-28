@@ -480,8 +480,11 @@ class TaskEngine:
         self.notices = []
         self._notice_seq = 0
         self.stop_event = threading.Event()
-        self.worker = threading.Thread(target=self._worker, name="ai-workbench-worker", daemon=True)
-        self.worker.start()
+        self.workers = []
+        for idx in range(4):
+            w = threading.Thread(target=self._worker, name=f"ai-workbench-worker-{idx + 1}", daemon=True)
+            w.start()
+            self.workers.append(w)
 
     def get_stream_snapshot(self, run_id=None):
         with self.stream_lock:
@@ -677,6 +680,9 @@ class TaskEngine:
 
     def invalidate_cli_sessions(self, run_id, workspace_dir=""):
         key = f"run:{run_id}:direct:{str(workspace_dir or '').strip()}"
+        CODEX_POOL.cancel_run(run_id)
+        AGY_POOL.cancel_run(run_id)
+        DSH_POOL.cancel_run(run_id)
         CODEX_POOL.invalidate_session(key)
         AGY_POOL.invalidate_session(key)
         DSH_POOL.invalidate_session(key)
@@ -991,12 +997,11 @@ class TaskEngine:
         if run.get("mode") != "collaboration":
             raise ValueError("只有四角色协作任务支持从头重做")
         run_id = int(run["id"])
-        was_running = run["status"] == "running"
-        if run["status"] in ("running", "queued"):
-            self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
-            with self.stream_lock:
-                self.active_streams.pop(run_id, None)
-            self.events.publish("stream_end", {"run_id": run_id})
+        # 无论之前是 running / queued / stopped，均尝试取消后台可能残留的旧 CLI 调用并清理流状态
+        self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
+        with self.stream_lock:
+            self.active_streams.pop(run_id, None)
+        self.events.publish("stream_end", {"run_id": run_id})
 
         # 自动折叠上一版所有长交付物，只向新一轮协调员保留精简否决摘要 + 本次不满原因
         history = self.storage.get_messages(run_id, 0)["messages"]
@@ -1041,16 +1046,7 @@ class TaskEngine:
             context_summary=new_summary,
             summary_until_msg_id=new_until,
         )
-        if was_running:
-            # 旧阶段仍可能占着工作线程，单独拉起新一轮避免等待；旧结果会因 current_attempt 不匹配被丢弃
-            threading.Thread(
-                target=self._run_immediate,
-                args=(run_id,),
-                name=f"ai-workbench-restart-{run_id}",
-                daemon=True,
-            ).start()
-        else:
-            self.enqueue(run_id)
+        self.enqueue(run_id)
 
     def add_user_message(self, run_id, content, continue_run=True, attachments=None, interrupt=False):
         run = self.storage.get_run(run_id)
@@ -1176,8 +1172,10 @@ class TaskEngine:
     def shutdown(self):
         self.stop_event.set()
         self.events.close()
-        self.work.put(None)
-        self.worker.join(timeout=2)
+        for _ in self.workers:
+            self.work.put(None)
+        for w in self.workers:
+            w.join(timeout=2)
         shutdown_cli_sessions()
         self.storage.close()
 
@@ -1795,6 +1793,7 @@ class TaskEngine:
                 "content": f"以下是与当前阶段相关的上下文交接材料，请在此基础上完成当前阶段工作：\n\n{transcript}",
             })
         return {
+            "run_id": int(run["id"]),
             "title": run["title"],
             "goal": run["goal"],
             "phase": phase,

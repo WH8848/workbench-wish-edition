@@ -155,6 +155,38 @@ class WorkbenchTests(unittest.TestCase):
             ["协调员", "执行者", "复核员", "汇报员", "系统", "用户", "协调员", "执行者", "复核员", "汇报员"],
         )
 
+    def test_restart_after_stop_while_old_worker_still_blocked_does_not_hang(self):
+        # 模拟旧任务正在阻塞等待模型返回时，用户先点「停止」再点「从头重做」：
+        # 多 worker 调度应立即接管新一轮协调，绝不卡在 queued（「正在排队启动处理...」）
+        block_ev = threading.Event()
+        entered_ev = threading.Event()
+        calls = {"n": 0}
+
+        class SlowThenFastProvider:
+            def complete(self, request, on_event=None):
+                calls["n"] += 1
+                phase = request.get("phase")
+                if calls["n"] == 1:
+                    entered_ev.set()
+                    block_ev.wait(timeout=3.0)
+                    return {"content": json.dumps({"outcome": "delivered", "content": "旧请求慢返回", "question": None}, ensure_ascii=False)}
+                if phase == "reviewer":
+                    return {"content": json.dumps({"outcome": "pass", "content": "通过", "question": None}, ensure_ascii=False)}
+                return {"content": json.dumps({"outcome": "delivered", "content": f"新轮次 {phase} 完成", "question": None}, ensure_ascii=False)}
+
+        try:
+            with patch("engine.provider_for", return_value=SlowThenFastProvider()):
+                _, created = self.call("POST", "/api/runs", {"title": "防卡队测试", "goal": "测试任务", "mode": "collaboration"})
+                rid = created["id"]
+                self.call("POST", f"/api/runs/{rid}/actions", {"action": "start"})
+                self.assertTrue(entered_ev.wait(timeout=2.0))
+                self.call("POST", f"/api/runs/{rid}/actions", {"action": "stop"})
+                self.call("POST", f"/api/runs/{rid}/actions", {"action": "restart", "reason": "换最新源码路径"})
+                done = self.wait_status(rid, "completed", timeout=4)
+                self.assertEqual(done["phase"], "reporter")
+        finally:
+            block_ev.set()
+
     def test_context_compaction_dynamic_thresholds_restart_fold_and_stage_handoff(self):
         from storage import compute_compaction_threshold
 
