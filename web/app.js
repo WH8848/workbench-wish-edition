@@ -407,13 +407,15 @@ function bindEvents() {
     const q = getRunQueue();
     if (!q.length) return;
     const nextItem = q.shift();
-    renderQueuedPanel();
+    if (state.editingQueueItem?.item === nextItem) state.editingQueueItem = null;
+    renderQueuedPanel(true);
     if (nextItem) await sendMessagePayload(nextItem.content, nextItem.attachments, true);
   });
   $("#queued-clear-btn")?.addEventListener("click", () => {
     const q = getRunQueue();
     q.length = 0;
-    renderQueuedPanel();
+    if (state.editingQueueItem?.runId === state.selectedId) state.editingQueueItem = null;
+    renderQueuedPanel(true);
     showToast("已清空排队消息", 1400);
   });
   $("#attach-btn").addEventListener("click", () => $("#attach-input").click());

@@ -413,6 +413,10 @@ class Storage:
                 tot_cached = 0
                 tot_output = 0
                 tot_reasoning = 0
+                tot_decode_ms = 0
+                tot_tool_ms = 0
+                decode_output_tokens = 0
+                ttft_samples = []
                 latest_input = 0
                 latest_output = 0
                 latest_input_at = ""
@@ -438,6 +442,9 @@ class Storage:
                     a_uncached = int(u.get("uncached_input_tokens") or max(0, a_in - a_cached))
                     a_out = int(u.get("output_tokens") or 0)
                     a_reason = int(u.get("reasoning_tokens") or 0)
+                    a_dec_ms = int(u.get("decode_ms") or 0)
+                    a_tool_ms = int(u.get("tool_ms") or 0)
+                    a_ttft = u.get("ttft_ms")
 
                     tot_tokens += a_tot
                     tot_input += a_in
@@ -445,6 +452,16 @@ class Storage:
                     tot_uncached += a_uncached
                     tot_output += a_out
                     tot_reasoning += a_reason
+                    if a_dec_ms > 0:
+                        tot_decode_ms += a_dec_ms
+                        decode_output_tokens += a_out if a_out > 0 else a_tot
+                    if a_tool_ms > 0:
+                        tot_tool_ms += a_tool_ms
+                    if a_ttft is not None:
+                        try:
+                            ttft_samples.append(max(0, int(a_ttft)))
+                        except (TypeError, ValueError):
+                            pass
                     if a_in > 0:
                         latest_input = a_in
                         latest_output = a_out
@@ -458,11 +475,15 @@ class Storage:
                 latest_cache_hit_pct = (
                     int(round(latest_input_cached / latest_input * 100)) if latest_input > 0 else None
                 )
+                e2e_tps = 0
                 if model_duration_ms > 0:
                     tps_basis = tot_output if tot_output > 0 else tot_tokens
-                    tps = int(round(tps_basis / (model_duration_ms / 1000.0))) if tps_basis > 0 else 0
+                    e2e_tps = int(round(tps_basis / (model_duration_ms / 1000.0))) if tps_basis > 0 else 0
+                if tot_decode_ms > 0 and decode_output_tokens > 0:
+                    tps = int(round(decode_output_tokens / (tot_decode_ms / 1000.0)))
                 else:
-                    tps = 0
+                    tps = e2e_tps
+                avg_ttft_ms = int(round(sum(ttft_samples) / len(ttft_samples))) if ttft_samples else None
 
                 # 上下文拆解（按当前阶段模型上限 + 有效上下文锚点计算）
                 members = result.get("members") or []
@@ -532,8 +553,12 @@ class Storage:
                     "steps": success_steps,
                     "total_attempts": total_steps,
                     "model_duration_ms": model_duration_ms,
+                    "decode_duration_ms": tot_decode_ms,
+                    "tool_duration_ms": tot_tool_ms,
+                    "avg_ttft_ms": avg_ttft_ms,
                     "avg_step_ms": avg_step_ms,
                     "tps": tps,
+                    "e2e_tps": e2e_tps,
                     "tokens": {
                         "total": tot_tokens,
                         "input": tot_input,

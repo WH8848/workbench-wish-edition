@@ -95,6 +95,7 @@ export const state = {
   homeAttachments: [],
   attachments: [],
   messageQueues: {},
+  editingQueueItem: null,
   sendMode: localStorage.getItem(STORAGE_SEND_MODE) === "now" ? "now" : "queue",
   permissionMode: ["read_only", "workspace_write", "full_access"].includes(localStorage.getItem(STORAGE_PERM_MODE))
     ? localStorage.getItem(STORAGE_PERM_MODE)

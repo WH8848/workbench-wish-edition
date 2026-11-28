@@ -459,6 +459,66 @@ class ProtocolReplayAndMaintenanceTests(unittest.TestCase):
             eng.shutdown()
             st_db.close()
 
+    def test_timing_split_decode_tps_ttft_and_readonly_skips_checkpoint(self):
+        import time as _time
+        import engine as engine_mod
+        from storage import Storage
+
+        ws_dir = self.tmp_path / "timing_ws"
+        ws_dir.mkdir()
+        st_db = Storage(str(self.tmp_path / "timing.db"))
+        st_db.set_config("ui_prefs", {"permission_mode": "read_only"})
+        eng = engine_mod.TaskEngine(st_db)
+
+        class _TimedToolProvider:
+            kind = "http"
+            name = "TimedMock"
+
+            def complete(self, req, on_event=None):
+                _time.sleep(0.06)  # TTFT prefill wait
+                if on_event:
+                    on_event({"type": "thinking_delta", "delta": "thinking"})
+                _time.sleep(0.05)  # decode segment 1
+                if on_event:
+                    on_event({"type": "tool", "tool_type": "tool", "title": "read_file", "status": "running"})
+                _time.sleep(0.25)  # slow tool execution (should NOT penalize pure decode TPS)
+                if on_event:
+                    on_event({"type": "tool", "tool_type": "tool", "title": "read_file", "status": "completed"})
+                if on_event:
+                    on_event({"type": "text_delta", "delta": "final answer"})
+                _time.sleep(0.05)  # decode segment 2
+                return {
+                    "content": "final answer",
+                    "usage": {"input_tokens": 500, "output_tokens": 100, "total_tokens": 600},
+                }
+
+        try:
+            run_id = eng.create_run({
+                "title": "耗时拆分测试",
+                "goal": "测试纯解码 TPS",
+                "mode": "direct",
+                "workspace_dir": str(ws_dir),
+                "members": [{"id": "assistant", "role": "执行", "service": "http", "model": "deepseek-flash", "provider_name": "DeepSeek"}],
+            })
+            st_db.add_message(run_id, "user", "我", "测试纯解码 TPS")
+            with mock.patch.object(engine_mod, "provider_for", return_value=_TimedToolProvider()), \
+                 mock.patch.object(engine_mod, "capture_checkpoint") as mock_cp:
+                eng._direct(run_id)
+                # read_only mode must skip hidden Git checkpoints completely
+                mock_cp.assert_not_called()
+
+            stats = st_db.get_run(run_id)["stats"]
+            self.assertGreaterEqual(stats["tool_duration_ms"], 180)
+            self.assertGreater(stats["decode_duration_ms"], 0)
+            self.assertLess(stats["decode_duration_ms"], stats["model_duration_ms"])
+            self.assertIsNotNone(stats["avg_ttft_ms"])
+            self.assertGreaterEqual(stats["avg_ttft_ms"], 30)
+            # Pure decode TPS excludes tool wait so it must be strictly higher than end-to-end TPS
+            self.assertGreater(stats["tps"], stats["e2e_tps"])
+        finally:
+            eng.shutdown()
+            st_db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

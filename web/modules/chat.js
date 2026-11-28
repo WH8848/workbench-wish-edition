@@ -333,6 +333,16 @@ export function renderStatsPopoverContent(tab, run) {
 
   if (tab === "session") {
     const totalAtt = Number(s.total_attempts || s.steps || 0);
+    const hasSplit = Number(s.decode_duration_ms || 0) > 0;
+    const decodeRow = hasSplit
+      ? `<div class="sp-row"><span class="sp-label">纯生成 / 工具用时</span><span class="sp-val">${escapeHtml(formatDurationCompact(s.decode_duration_ms))} / ${escapeHtml(formatDurationCompact(s.tool_duration_ms || 0))}</span></div>`
+      : "";
+    const ttftRow = s.avg_ttft_ms != null
+      ? `<div class="sp-row"><span class="sp-label">平均首字延迟 (TTFT)</span><span class="sp-val">${escapeHtml(formatDurationCompact(s.avg_ttft_ms))}</span></div>`
+      : "";
+    const tpsText = s.tps > 0
+      ? (s.e2e_tps > 0 && s.e2e_tps !== s.tps ? `${s.tps} tok/s（含工具 ${s.e2e_tps}）` : `${s.tps} tok/s`)
+      : "—";
     pop.innerHTML = `
       <div class="sp-head">
         <span class="sp-head-left">
@@ -347,10 +357,12 @@ export function renderStatsPopoverContent(tab, run) {
       </div>
       <div class="sp-divider"></div>
       <div class="sp-rows">
-        <div class="sp-row"><span class="sp-label">模型用时</span><span class="sp-val">${escapeHtml(formatDurationCompact(s.model_duration_ms))}</span></div>
+        <div class="sp-row"><span class="sp-label">端到端总耗时</span><span class="sp-val">${escapeHtml(formatDurationCompact(s.model_duration_ms))}</span></div>
+        ${decodeRow}
+        ${ttftRow}
         <div class="sp-row"><span class="sp-label">单步平均用时</span><span class="sp-val">${escapeHtml(formatDurationCompact(s.avg_step_ms))}</span></div>
         <div class="sp-row"><span class="sp-label">成功 / 总调用</span><span class="sp-val">${s.steps} / ${totalAtt} 步</span></div>
-        <div class="sp-row"><span class="sp-label">输出速度 (TPS)</span><span class="sp-val">${s.tps > 0 ? `${s.tps} tok/s` : "—"}</span></div>
+        <div class="sp-row"><span class="sp-label">纯解码速度 (TPS)</span><span class="sp-val">${escapeHtml(tpsText)}</span></div>
       </div>
     `;
   } else if (tab === "tokens") {
@@ -859,12 +871,18 @@ export function getRunQueue(runId = state.selectedId) {
   return state.messageQueues[runId];
 }
 
-export function renderQueuedPanel() {
+export function renderQueuedPanel(force = false) {
   const panel = $("#queued-panel");
   const listEl = $("#queued-list");
   if (!panel || !listEl) return;
   const runId = state.selectedId;
   const q = getRunQueue(runId);
+  if (
+    state.editingQueueItem &&
+    (state.editingQueueItem.runId !== runId || !q.includes(state.editingQueueItem.item))
+  ) {
+    state.editingQueueItem = null;
+  }
   if (!q.length) {
     panel.hidden = true;
     listEl.innerHTML = "";
@@ -878,30 +896,125 @@ export function renderQueuedPanel() {
   const flushBtn = $("#queued-flush-btn");
   if (flushBtn) flushBtn.hidden = Boolean(isBusy);
 
+  // 编辑中且队列条数未变时跳过列表 DOM 重建，避免轮询刷新打断输入和焦点
+  if (
+    !force &&
+    state.editingQueueItem &&
+    state.editingQueueItem.runId === runId &&
+    listEl.querySelector(".queued-edit-input") &&
+    listEl.children.length === q.length
+  ) {
+    return;
+  }
+
   listEl.innerHTML = "";
   q.forEach((item, idx) => {
     const row = document.createElement("div");
-    row.className = "queued-item";
-    const attBadge = item.attachments?.length ? ` [📎${item.attachments.length}]` : "";
-    row.innerHTML = `
-      <div class="queued-item-main">
-        <span class="queued-idx">#${idx + 1}</span>
-        <span class="queued-text">${escapeHtml((item.content || "") + attBadge)}</span>
-      </div>
-      <div class="queued-item-acts">
-        <button type="button" class="queued-mini-btn act-q-now" title="插队立即发送这条消息">立即发送</button>
-        <button type="button" class="queued-mini-btn act-q-del" title="从队列移除">✕</button>
-      </div>
-    `;
-    row.querySelector(".act-q-now").addEventListener("click", async () => {
-      const [picked] = q.splice(idx, 1);
-      renderQueuedPanel();
-      if (picked) await sendMessagePayload(picked.content, picked.attachments, true);
-    });
-    row.querySelector(".act-q-del").addEventListener("click", () => {
-      q.splice(idx, 1);
-      renderQueuedPanel();
-    });
+    const isEditing = Boolean(
+      state.editingQueueItem &&
+      state.editingQueueItem.runId === runId &&
+      state.editingQueueItem.item === item
+    );
+    const attCount = item.attachments?.length || 0;
+    const attBadge = attCount ? ` [📎${attCount}]` : "";
+
+    if (isEditing) {
+      row.className = "queued-item is-editing";
+      const attTagHtml = attCount ? `<span class="queued-att-tag" title="保留原有附件">📎${attCount}</span>` : "";
+      row.innerHTML = `
+        <div class="queued-edit-wrap">
+          <span class="queued-idx">#${idx + 1}</span>
+          <textarea class="queued-edit-input" rows="1" placeholder="修改排队消息内容…"></textarea>
+          ${attTagHtml}
+        </div>
+        <div class="queued-item-acts">
+          <button type="button" class="queued-mini-btn is-primary act-q-save" title="保存修改 (Enter)">保存</button>
+          <button type="button" class="queued-mini-btn act-q-cancel" title="取消修改 (Esc)">取消</button>
+        </div>
+      `;
+      const ta = row.querySelector(".queued-edit-input");
+      ta.value = state.editingQueueItem.draft ?? item.content ?? "";
+      const autoResize = () => {
+        ta.style.height = "auto";
+        ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+      };
+      const commitEdit = () => {
+        const nextText = ta.value.trim();
+        if (!nextText && !attCount) {
+          showToast("排队消息内容不能为空", 1600);
+          ta.focus();
+          return;
+        }
+        item.content =
+          nextText ||
+          (item.attachments.some((a) => a.kind === "image") ? "请查看并分析这些图片" : "请查看并分析这些文件");
+        state.editingQueueItem = null;
+        renderQueuedPanel(true);
+        showToast("已修改排队消息", 1400);
+        if (state.selectedRun) maybeDispatchNextQueued(state.selectedRun);
+      };
+      const cancelEdit = () => {
+        state.editingQueueItem = null;
+        renderQueuedPanel(true);
+        if (state.selectedRun) maybeDispatchNextQueued(state.selectedRun);
+      };
+      ta.addEventListener("input", () => {
+        if (state.editingQueueItem && state.editingQueueItem.item === item) {
+          state.editingQueueItem.draft = ta.value;
+        }
+        autoResize();
+      });
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          commitEdit();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          cancelEdit();
+        }
+      });
+      row.querySelector(".act-q-save").addEventListener("click", commitEdit);
+      row.querySelector(".act-q-cancel").addEventListener("click", cancelEdit);
+      const shouldFocus = Boolean(state.editingQueueItem.needsFocus);
+      state.editingQueueItem.needsFocus = false;
+      requestAnimationFrame(() => {
+        autoResize();
+        if (shouldFocus) {
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      });
+    } else {
+      row.className = "queued-item";
+      row.innerHTML = `
+        <div class="queued-item-main" title="双击修改这条排队消息">
+          <span class="queued-idx">#${idx + 1}</span>
+          <span class="queued-text">${escapeHtml((item.content || "") + attBadge)}</span>
+        </div>
+        <div class="queued-item-acts">
+          <button type="button" class="queued-mini-btn act-q-edit" title="修改这条消息">修改</button>
+          <button type="button" class="queued-mini-btn act-q-now" title="插队立即发送这条消息">立即发送</button>
+          <button type="button" class="queued-mini-btn act-q-del" title="从队列移除">✕</button>
+        </div>
+      `;
+      const startEdit = () => {
+        state.editingQueueItem = { runId, item, draft: item.content || "", needsFocus: true };
+        renderQueuedPanel(true);
+      };
+      row.querySelector(".act-q-edit").addEventListener("click", startEdit);
+      row.querySelector(".queued-item-main").addEventListener("dblclick", startEdit);
+      row.querySelector(".act-q-now").addEventListener("click", async () => {
+        const [picked] = q.splice(idx, 1);
+        if (state.editingQueueItem?.item === picked) state.editingQueueItem = null;
+        renderQueuedPanel(true);
+        if (picked) await sendMessagePayload(picked.content, picked.attachments, true);
+      });
+      row.querySelector(".act-q-del").addEventListener("click", () => {
+        const [removed] = q.splice(idx, 1);
+        if (state.editingQueueItem?.item === removed) state.editingQueueItem = null;
+        renderQueuedPanel(true);
+      });
+    }
     listEl.appendChild(row);
   });
 }
@@ -912,9 +1025,13 @@ export async function maybeDispatchNextQueued(run) {
   if (run.status !== "completed" && run.status !== "waiting_user") return;
   const q = getRunQueue(run.id);
   if (!q.length || !q[0].autoDispatch) return;
+  // 正在修改本会话的排队消息时暂缓自动发出，等保存或取消后再发送
+  if (state.editingQueueItem && state.editingQueueItem.runId === run.id && q.includes(state.editingQueueItem.item)) {
+    return;
+  }
   state.dispatchingQueue = true;
   const nextItem = q.shift();
-  renderQueuedPanel();
+  renderQueuedPanel(true);
   try {
     await sendMessagePayload(nextItem.content, nextItem.attachments, false);
   } finally {

@@ -143,14 +143,112 @@ SKIP_WORKSPACE_DIRS = {
 }
 
 
+_WS_SUMMARY_CACHE = {}  # (ws_str, max_entries, max_chars) -> (monotonic_ts, text)
+_WS_SUMMARY_LOCK = threading.Lock()
+
+
+class _AttemptTimer:
+    """Track TTFT, pure decode time, and tool execution time across interleaved agent steps."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.started_mono = time.monotonic()
+        self.first_token_mono = None
+        self.ttft_ms = None
+        self.decode_ms = 0.0
+        self.tool_ms = 0.0
+        self._state = "prefill"  # "prefill" | "decode" | "tool"
+        self._seg_start = self.started_mono
+
+    def reset_start(self):
+        with self._lock:
+            now = time.monotonic()
+            self.started_mono = now
+            self.first_token_mono = None
+            self.ttft_ms = None
+            self.decode_ms = 0.0
+            self.tool_ms = 0.0
+            self._state = "prefill"
+            self._seg_start = now
+
+    def record_event(self, ev):
+        if not isinstance(ev, dict):
+            return
+        etype = ev.get("type")
+        now = time.monotonic()
+        with self._lock:
+            if etype in ("thinking_delta", "text_delta"):
+                if not ev.get("delta"):
+                    return
+                if self.first_token_mono is None:
+                    self.first_token_mono = now
+                    self.ttft_ms = max(0, int((now - self.started_mono) * 1000))
+                if self._state == "tool":
+                    self.tool_ms += max(0.0, (now - self._seg_start) * 1000.0)
+                    self._state = "decode"
+                    self._seg_start = now
+                elif self._state == "prefill":
+                    self._state = "decode"
+                    self._seg_start = now
+            elif etype == "tool":
+                status = str(ev.get("status") or "running").lower()
+                if status == "running":
+                    if self._state == "decode":
+                        self.decode_ms += max(0.0, (now - self._seg_start) * 1000.0)
+                    if self._state != "tool":
+                        self._state = "tool"
+                        self._seg_start = now
+                elif status in ("completed", "failed", "cancelled", "done"):
+                    if self._state == "tool":
+                        self.tool_ms += max(0.0, (now - self._seg_start) * 1000.0)
+                        self._state = "prefill"
+                        self._seg_start = now
+
+    def finalize(self):
+        now = time.monotonic()
+        with self._lock:
+            if self._state == "decode":
+                self.decode_ms += max(0.0, (now - self._seg_start) * 1000.0)
+            elif self._state == "tool":
+                self.tool_ms += max(0.0, (now - self._seg_start) * 1000.0)
+            self._state = "done"
+            self._seg_start = now
+            total_ms = max(1, int((now - self.started_mono) * 1000))
+            tool_i = max(0, min(total_ms, int(round(self.tool_ms))))
+            decode_i = int(round(self.decode_ms))
+            if decode_i <= 0:
+                ttft_part = int(self.ttft_ms or 0)
+                decode_i = max(1, total_ms - tool_i - min(ttft_part, max(0, total_ms - tool_i - 1)))
+            else:
+                decode_i = min(decode_i, max(1, total_ms - tool_i))
+            out = {
+                "duration_ms": total_ms,
+                "decode_ms": decode_i,
+                "tool_ms": tool_i,
+            }
+            if self.ttft_ms is not None:
+                out["ttft_ms"] = int(self.ttft_ms)
+            return out
+
+
 def summarize_workspace(workspace_dir, max_entries=36, max_chars=2400):
-    """Build a compact read-only listing of the project folder for model context."""
+    """Build a compact read-only listing of the project folder for model context (15s TTL cache)."""
     ws = str(workspace_dir or "").strip()
     if not ws:
         return ""
     root = Path(ws)
     if not root.is_dir():
         return ""
+    cache_key = (ws, int(max_entries), int(max_chars))
+    now_mono = time.monotonic()
+    try:
+        dir_mtime = root.stat().st_mtime
+    except OSError:
+        dir_mtime = 0.0
+    with _WS_SUMMARY_LOCK:
+        cached = _WS_SUMMARY_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < 15.0 and cached[1] == dir_mtime:
+            return cached[2]
     lines = []
     try:
         entries = sorted(root.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
@@ -177,10 +275,15 @@ def summarize_workspace(workspace_dir, max_entries=36, max_chars=2400):
     except OSError:
         return ""
     if not lines:
-        return f"当前工作区目录：{root}（空目录）"
-    text = f"当前工作区目录：{root}\n目录结构概览：\n" + "\n".join(lines)
-    if len(text) > max_chars:
-        text = text[: max_chars - 12].rstrip() + "\n...（目录略）"
+        text = f"当前工作区目录：{root}（空目录）"
+    else:
+        text = f"当前工作区目录：{root}\n目录结构概览：\n" + "\n".join(lines)
+        if len(text) > max_chars:
+            text = text[: max_chars - 12].rstrip() + "\n...（目录略）"
+    with _WS_SUMMARY_LOCK:
+        _WS_SUMMARY_CACHE[cache_key] = (now_mono, dir_mtime, text)
+        if len(_WS_SUMMARY_CACHE) > 64:
+            _WS_SUMMARY_CACHE.pop(next(iter(_WS_SUMMARY_CACHE)))
     return text
 
 
@@ -488,6 +591,8 @@ class TaskEngine:
         self.events = EventHub()
         self.notices = []
         self._notice_seq = 0
+        self._cp_lock = threading.Lock()
+        self._cp_threads = []
         self.stop_event = threading.Event()
         self.workers = []
         for idx in range(4):
@@ -556,13 +661,15 @@ class TaskEngine:
         if removed:
             self.events.publish("stream_end", {"run_id": int(run_id), "attempt_id": int(attempt_id)})
 
-    def _make_stream_callback(self, run_id, attempt_id, is_collab=False):
+    def _make_stream_callback(self, run_id, attempt_id, is_collab=False, timer=None):
         rid = int(run_id)
         aid = int(attempt_id)
 
         def _on_event(ev):
             if not isinstance(ev, dict):
                 return
+            if timer is not None:
+                timer.record_event(ev)
             etype = ev.get("type")
             pub = None
             with self.stream_lock:
@@ -686,6 +793,42 @@ class TaskEngine:
         if isinstance(prefs, dict):
             return normalize_permission_mode(prefs.get("permission_mode", "read_only"))
         return "read_only"
+
+    @staticmethod
+    def _has_git_dir(workspace_dir):
+        try:
+            p = Path(workspace_dir).resolve()
+            if not p.is_dir():
+                return False
+            for cur in (p, *p.parents):
+                if (cur / ".git").exists():
+                    return True
+        except OSError:
+            return False
+        return False
+
+    def _schedule_checkpoint_async(self, workspace_dir, run_id, label, kind="pre", perm_mode=None):
+        """Capture hidden Git checkpoint without blocking model TTFT; skipped in read_only or non-git dirs."""
+        ws = str(workspace_dir or "").strip()
+        if not ws or self.stop_event.is_set() or not self._has_git_dir(ws):
+            return
+        mode = normalize_permission_mode(perm_mode if perm_mode is not None else self._current_permission_mode())
+        if mode == "read_only":
+            return
+
+        def _worker():
+            try:
+                cp = capture_checkpoint(ws, run_id, label=label, kind=kind)
+                if kind == "post" and isinstance(cp, dict) and cp.get("ref"):
+                    self.events.publish("workspace_changed", {"run_id": int(run_id), "ref": cp["ref"]})
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_worker, name=f"cp-{kind}-{run_id}", daemon=True)
+        with self._cp_lock:
+            self._cp_threads = [x for x in self._cp_threads if x.is_alive()]
+            self._cp_threads.append(t)
+        t.start()
 
     def invalidate_cli_sessions(self, run_id, workspace_dir=""):
         key = f"run:{run_id}:direct:{str(workspace_dir or '').strip()}"
@@ -1209,6 +1352,12 @@ class TaskEngine:
             self.work.put(None)
         for w in self.workers:
             w.join(timeout=2)
+        with self._cp_lock:
+            cp_threads = list(self._cp_threads)
+            self._cp_threads.clear()
+        for t in cp_threads:
+            if t.is_alive():
+                t.join(timeout=2)
         shutdown_cli_sessions()
         self.storage.close()
 
@@ -1259,16 +1408,22 @@ class TaskEngine:
         self._start_stream(
             run_id, attempt_id, mode="collaboration", phase=phase, member=member, pname=pname, mname=mname
         )
-        on_event = self._make_stream_callback(run_id, attempt_id, is_collab=True)
+        timer = _AttemptTimer()
+        on_event = self._make_stream_callback(run_id, attempt_id, is_collab=True, timer=timer)
         run = self._maybe_auto_compact(run, member, extra_tokens=1600)
         request = self._request(run, phase, member, attempt_no)
         raw_content = ""
         t0 = time.monotonic()
         try:
-            try:
-                capture_checkpoint(run.get("workspace_dir"), run_id, label=f"{PHASE_TO_ROLE.get(phase, phase)}阶段前", kind="pre")
-            except Exception:
-                pass
+            self._schedule_checkpoint_async(
+                run.get("workspace_dir"),
+                run_id,
+                label=f"{PHASE_TO_ROLE.get(phase, phase)}阶段前",
+                kind="pre",
+                perm_mode=request.get("permission_mode"),
+            )
+            timer.reset_start()
+            t0 = timer.started_mono
             try:
                 result = provider_for(member, self.storage).complete(request, on_event=on_event)
             except ProviderError as first_exc:
@@ -1283,20 +1438,28 @@ class TaskEngine:
                     if cres.get("compacted"):
                         run = self.storage.get_run(run_id) or run
                         request = self._request(run, phase, member, attempt_no)
+                        timer.reset_start()
+                        t0 = timer.started_mono
                         result = provider_for(member, self.storage).complete(request, on_event=on_event)
                     else:
                         raise
                 else:
                     raise
-            try:
-                post_cp = capture_checkpoint(run.get("workspace_dir"), run_id, label=f"{PHASE_TO_ROLE.get(phase, phase)}阶段后", kind="post")
-                if isinstance(post_cp, dict) and post_cp.get("ref"):
-                    self.events.publish("workspace_changed", {"run_id": int(run_id), "ref": post_cp["ref"]})
-            except Exception:
-                pass
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            timing_stats = timer.finalize()
+            duration_ms = timing_stats["duration_ms"]
+            usage = dict(result.get("usage") or {}) if isinstance(result.get("usage"), dict) else {}
+            usage["decode_ms"] = timing_stats["decode_ms"]
+            usage["tool_ms"] = timing_stats["tool_ms"]
+            if "ttft_ms" in timing_stats:
+                usage["ttft_ms"] = timing_stats["ttft_ms"]
             tokens = _extract_tokens(usage)
+            self._schedule_checkpoint_async(
+                run.get("workspace_dir"),
+                run_id,
+                label=f"{PHASE_TO_ROLE.get(phase, phase)}阶段后",
+                kind="post",
+                perm_mode=request.get("permission_mode"),
+            )
             latest = self.storage.get_run(run_id)
             if not latest or latest["status"] == "stopped" or latest["current_attempt"] != attempt_id:
                 self._end_stream(run_id, attempt_id)
@@ -1494,7 +1657,8 @@ class TaskEngine:
         self._start_stream(
             run_id, attempt_id, mode="direct", phase=phase, member=member, pname=pname, mname=mname
         )
-        on_event = self._make_stream_callback(run_id, attempt_id, is_collab=False)
+        timer = _AttemptTimer()
+        on_event = self._make_stream_callback(run_id, attempt_id, is_collab=False, timer=timer)
         t0 = time.monotonic()
         try:
             ws_summary = summarize_workspace(run.get("workspace_dir"))
@@ -1615,10 +1779,15 @@ class TaskEngine:
                 return req, preview
 
             request, last_user_preview = _build_direct_payload(run)
-            try:
-                capture_checkpoint(run.get("workspace_dir"), run_id, label=f"第 {attempt_no} 轮前：{last_user_preview}", kind="pre")
-            except Exception:
-                pass
+            self._schedule_checkpoint_async(
+                run.get("workspace_dir"),
+                run_id,
+                label=f"第 {attempt_no} 轮前：{last_user_preview}",
+                kind="pre",
+                perm_mode=perm_mode,
+            )
+            timer.reset_start()
+            t0 = timer.started_mono
             try:
                 result = provider_for(member, self.storage).complete(request, on_event=on_event)
             except ProviderError as first_exc:
@@ -1633,20 +1802,28 @@ class TaskEngine:
                     if cres.get("compacted"):
                         run = self.storage.get_run(run_id) or run
                         request, last_user_preview = _build_direct_payload(run)
+                        timer.reset_start()
+                        t0 = timer.started_mono
                         result = provider_for(member, self.storage).complete(request, on_event=on_event)
                     else:
                         raise
                 else:
                     raise
-            try:
-                post_cp = capture_checkpoint(run.get("workspace_dir"), run_id, label=f"第 {attempt_no} 轮后：{last_user_preview}", kind="post")
-                if isinstance(post_cp, dict) and post_cp.get("ref"):
-                    self.events.publish("workspace_changed", {"run_id": int(run_id), "ref": post_cp["ref"]})
-            except Exception:
-                pass
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            timing_stats = timer.finalize()
+            duration_ms = timing_stats["duration_ms"]
+            usage = dict(result.get("usage") or {}) if isinstance(result.get("usage"), dict) else {}
+            usage["decode_ms"] = timing_stats["decode_ms"]
+            usage["tool_ms"] = timing_stats["tool_ms"]
+            if "ttft_ms" in timing_stats:
+                usage["ttft_ms"] = timing_stats["ttft_ms"]
             tokens = _extract_tokens(usage)
+            self._schedule_checkpoint_async(
+                run.get("workspace_dir"),
+                run_id,
+                label=f"第 {attempt_no} 轮后：{last_user_preview}",
+                kind="post",
+                perm_mode=perm_mode,
+            )
             latest = self.storage.get_run(run_id)
             if not latest or latest["status"] == "stopped" or latest["current_attempt"] != attempt_id:
                 self._end_stream(run_id, attempt_id)
