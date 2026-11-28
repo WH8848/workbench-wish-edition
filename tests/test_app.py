@@ -122,6 +122,39 @@ class WorkbenchTests(unittest.TestCase):
             self.call("POST", f"/api/runs/{direct['id']}/actions", {"action": "restart"})
         self.assertEqual(ctx.exception.code, 400)
 
+    def test_collaboration_follow_up_starts_new_round_from_coordinator(self):
+        members = [
+            {"id": "c1", "display_name": "协调员", "role": "协调", "service": "mock", "model": "simulated"},
+            {"id": "e1", "display_name": "执行者", "role": "执行", "service": "mock", "model": "simulated"},
+            {"id": "r1", "display_name": "复核员", "role": "复核", "service": "mock", "model": "simulated"},
+            {"id": "p1", "display_name": "汇报员", "role": "汇报", "service": "mock", "model": "simulated"},
+        ]
+        _, created = self.call(
+            "POST",
+            "/api/runs",
+            {"title": "项目盘点", "goal": "查看文件夹内全部文件还有github", "mode": "collaboration", "members": members},
+        )
+        rid = created["id"]
+        self.call("POST", f"/api/runs/{rid}/actions", {"action": "start"})
+        self.wait_status(rid, "completed")
+
+        # 第一轮完成后发新需求：应自动归档上一轮、刷新 goal、并从协调阶段开始走完整四阶段
+        _, after_msg = self.call(
+            "POST",
+            f"/api/runs/{rid}/messages",
+            {"content": "修复观战队友后出牌落点不稳定的 bug", "continue_run": True},
+        )
+        self.assertEqual(after_msg["goal"], "修复观战队友后出牌落点不稳定的 bug")
+        self.assertGreater(after_msg["summary_until_msg_id"], 0)
+        self.wait_status(rid, "completed")
+
+        _, msgs = self.call("GET", f"/api/runs/{rid}/messages?after=0")
+        names = [m["sender_name"] for m in msgs["messages"]]
+        self.assertEqual(
+            names,
+            ["协调员", "执行者", "复核员", "汇报员", "系统", "用户", "协调员", "执行者", "复核员", "汇报员"],
+        )
+
     def test_context_compaction_dynamic_thresholds_restart_fold_and_stage_handoff(self):
         from storage import compute_compaction_threshold
 

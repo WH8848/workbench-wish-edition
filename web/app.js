@@ -3861,12 +3861,15 @@
 
     const box = $("#messages");
     const scroller = $("#messages-scroll");
-    const newMsgs = msgData.messages || [];
+    const existingIds = new Set(state.messagesCache.map((x) => Number(x.id)));
+    const newMsgs = (msgData.messages || []).filter(
+      (m) => !existingIds.has(Number(m.id)) && !box.querySelector(`[data-msg-id="${m.id}"]`)
+    );
 
     if (newMsgs.length > 0) {
       const emptyEl = box.querySelector(".msg-empty");
       if (emptyEl) emptyEl.remove();
-      const isInitialLoad = state.after === 0;
+      const isInitialLoad = state.after === 0 && state.messagesCache.length === 0;
       const liveCard = $("#live-stream-card");
       const replacingLive = Boolean(liveCard && (state.liveStreams[runId]?.finishing || (run.status !== "running" && run.status !== "queued")));
       if (replacingLive) {
@@ -3876,6 +3879,7 @@
       const frag = document.createDocumentFragment();
       const appendedCards = [];
       for (const m of newMsgs) {
+        existingIds.add(Number(m.id));
         state.messagesCache.push(m);
         const card = createMessageCard(m);
         if (!isInitialLoad && !replacingLive) {
@@ -3890,11 +3894,13 @@
       for (const card of appendedCards) {
         applyFoldingIfLong(card);
       }
-      state.after = msgData.next_after;
+      state.after = Math.max(state.after, Number(msgData.next_after || 0));
       const hasNewUserMsg = !isInitialLoad && newMsgs.some((m) => m.sender_type === "user");
       scrollFollow.follow(isInitialLoad || hasNewUserMsg, false);
       renderTimeline();
       if (state.sidePanelOpen && state.sidePanelTab === "report") renderSidePanelReport();
+    } else if (Number(msgData.next_after || 0) > state.after) {
+      state.after = Number(msgData.next_after);
     } else if (state.after === 0 && !box.children.length && !state.liveStreams[runId] && !run.live_stream) {
       renderTimeline();
       box.innerHTML =
@@ -4054,7 +4060,6 @@
         });
       }
       if (interrupt && isBusy) showToast("已插队直接发送", 1600);
-      await loadDetail();
       await loadRuns(true);
     } catch (err) {
       showToast(err.message);

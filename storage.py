@@ -512,6 +512,7 @@ class Storage:
             "pending_question",
             "resume_phase",
             "title",
+            "goal",
             "workspace_dir",
             "project_id",
             "archived",

@@ -1028,7 +1028,7 @@ class TaskEngine:
             note = "【从头重做】请从协调阶段重新梳理并推进本任务，结合上一版进展保留合理部分并修正需要调整的地方。"
         self.storage.add_message(run_id, "user", "用户", note)
 
-        # 记录本轮起点与折叠锚点：之后各阶段的尝试次数与复核打回上限只统计本轮
+        # 记录本轮起点与折叠锚点：保留当前任务 goal，由用户重做说明指导协调员重新规划
         self.storage.update_run(
             run_id,
             phase="coordinator",
@@ -1064,6 +1064,33 @@ class TaskEngine:
             has_img = any(a.get("kind") == "image" for a in clean_att)
             content = "请查看并分析这些图片" if has_img else "请查看并分析这些文件"
         meta = {"attachments": clean_att} if clean_att else {}
+        is_new_collab_round = (
+            continue_run
+            and run["mode"] == "collaboration"
+            and run["status"] == "completed"
+        )
+        new_summary = str(run.get("context_summary") or "")
+        new_until = int(run.get("summary_until_msg_id") or 0)
+        if is_new_collab_round:
+            # 上一轮四阶段已完成，用户提出新需求：折叠上一轮旧任务产出，避免旧协调清单绑架新一轮，并从协调阶段完整开启新一轮
+            prev_hist = self.storage.get_messages(run_id, 0)["messages"]
+            prev_msgs = [m for m in prev_hist if m.get("sender_type") != "system" and int(m["id"]) > new_until]
+            if prev_msgs:
+                new_summary = _build_structured_summary(
+                    prev_msgs,
+                    prev_summary=new_summary,
+                    heading="上一轮已完成任务摘要（仅供参考，本轮请严格以最新用户需求为目标）",
+                    max_chars=2400,
+                )
+                new_until = int(prev_msgs[-1]["id"])
+                self.storage.add_message(
+                    run_id,
+                    "system",
+                    "系统",
+                    f"—— 新需求开始：已自动归档上一轮 {len(prev_msgs)} 条记录，进入协调阶段 ——",
+                    message_type="compaction",
+                )
+
         self.storage.add_message(run_id, "user", "用户", content, meta=meta)
         if not continue_run:
             return self.enrich_run(self.storage.get_run(run_id))
@@ -1103,10 +1130,32 @@ class TaskEngine:
         elif run["mode"] == "direct" and run["status"] in ("completed", "stopped", "failed"):
             self.storage.update_run(run_id, status="queued", last_error=None)
             self.enqueue(run_id)
-        elif run["mode"] == "collaboration" and run["status"] in ("stopped", "failed", "completed"):
-            # 用户在协作完成后继续追问/补充要求：回到执行阶段继续完善
-            next_phase = "executor" if run["status"] == "completed" else run["phase"]
-            self.storage.update_run(run_id, phase=next_phase, status="queued", last_error=None, pending_question=None)
+        elif run["mode"] == "collaboration" and run["status"] == "completed":
+            self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
+            self.storage.update_run(
+                run_id,
+                goal=content[:2000],
+                phase="coordinator",
+                status="queued",
+                current_attempt=0,
+                last_error=None,
+                pending_question=None,
+                resume_phase=None,
+                round_started_attempt=self.storage.latest_attempt_id(run_id),
+                context_summary=new_summary,
+                summary_until_msg_id=new_until,
+            )
+            self.enqueue(run_id)
+        elif run["mode"] == "collaboration" and run["status"] in ("stopped", "failed"):
+            # 中途停止/失败后用户发来新要求：更新当前任务目标并从协调重新拆解，防止继续沿用过时旧目标
+            self.storage.update_run(
+                run_id,
+                goal=content[:2000],
+                phase="coordinator",
+                status="queued",
+                last_error=None,
+                pending_question=None,
+            )
             self.enqueue(run_id)
         self._emit_run_updated(run_id, "user_message")
         return self.enrich_run(self.storage.get_run(run_id))
