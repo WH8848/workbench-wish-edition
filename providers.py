@@ -700,6 +700,8 @@ class DshCLIProvider:
                 permission_mode=request.get("permission_mode", "read_only"),
                 max_tool_calls=request.get("max_tool_calls"),
                 ephemeral=bool(request.get("fast_test") or not request.get("session_key")),
+                persisted_session=request.get("persisted_session"),
+                on_session_update=request.get("on_session_update"),
                 timeout=self.timeout,
                 on_event=on_event,
             )

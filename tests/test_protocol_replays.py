@@ -973,6 +973,99 @@ class ProtocolReplayAndMaintenanceTests(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_clean_handoff_no_transcript_dump_permission_reuse_and_dsh_resume(self):
+        old_png = self.tmp_path / "old_shot.png"
+        old_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+        # 1. Multi-turn handoff into a fresh Codex thread: user bubble must ONLY hold latest question,
+        #    prior turns go into compact developerInstructions summary, and old images must NOT be resent.
+        log_codex = self.tmp_path / "codex_handoff.jsonl"
+        cpool = CodexAppServerPool()
+        try:
+            with _replay_subprocess("codex", log_codex):
+                cpool.complete_turn(
+                    "fake_codex",
+                    messages=[
+                        {"role": "system", "content": "系统底线"},
+                        {"role": "user", "content": "这是什么页面"},
+                        {"role": "assistant", "content": "这是工作台首页"},
+                        {"role": "user", "content": "工作台有什么优点和缺点"},
+                    ],
+                    model="gpt-6-sol",
+                    workspace_dir=str(self.tmp_path),
+                    images=[str(old_png)],
+                    latest_images=[],
+                    session_key="run:808:direct",
+                    permission_mode="read_only",
+                )
+                # 2. Switch permission mode on the same session: MUST reuse same thread with sandboxPolicy (no 2nd thread/start)
+                cpool.complete_turn(
+                    "fake_codex",
+                    messages=[
+                        {"role": "system", "content": "系统底线"},
+                        {"role": "user", "content": "这是什么页面"},
+                        {"role": "assistant", "content": "这是工作台首页"},
+                        {"role": "user", "content": "工作台有什么优点和缺点"},
+                        {"role": "assistant", "content": "优点和缺点总结"},
+                        {"role": "user", "content": "直接帮我改代码"},
+                    ],
+                    model="gpt-6-sol",
+                    workspace_dir=str(self.tmp_path),
+                    images=[str(old_png)],
+                    latest_images=[],
+                    session_key="run:808:direct",
+                    permission_mode="full_access",
+                )
+        finally:
+            cpool.shutdown()
+
+        rec = [r["msg"] for r in _read_recorded(log_codex)]
+        starts = [m for m in rec if m.get("method") == "thread/start"]
+        turns = [m for m in rec if m.get("method") == "turn/start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(turns), 2)
+        # First turn user input MUST be ONLY the latest user question, NOT the old transcript
+        first_txt = turns[0]["params"]["input"][0]["text"]
+        self.assertEqual(first_txt, "工作台有什么优点和缺点")
+        self.assertFalse(any(it.get("type") == "localImage" for it in turns[0]["params"]["input"]))
+        # Prior context must be condensed into developerInstructions
+        self.assertIn("前情摘要", starts[0]["params"].get("developerInstructions") or "")
+        self.assertIn("这是什么页面", starts[0]["params"].get("developerInstructions") or "")
+        # Second turn after permission switch reuses the thread and sends sandboxPolicy override
+        self.assertEqual(turns[1]["params"]["threadId"], turns[0]["params"]["threadId"])
+        self.assertEqual(turns[1]["params"].get("sandboxPolicy"), {"type": "dangerFullAccess"})
+        self.assertEqual(turns[1]["params"]["input"][0]["text"], "直接帮我改代码")
+
+        # 3. DSH ACP persisted session resume across restart
+        log_dsh = self.tmp_path / "dsh_resume.jsonl"
+        dpool = DshAcpPool()
+        saved = {}
+        try:
+            with _replay_subprocess("dsh", log_dsh):
+                dpool.complete_turn(
+                    "fake_dsh",
+                    messages=[
+                        {"role": "user", "content": "第一问"},
+                        {"role": "assistant", "content": "第一答"},
+                        {"role": "user", "content": "重启后继续问"},
+                    ],
+                    model="deepseek-flash",
+                    workspace_dir=str(self.tmp_path),
+                    session_key="run:809:direct",
+                    persisted_session={
+                        "external_id": "dsh_sess_persisted_1",
+                        "workspace_dir": str(self.tmp_path),
+                        "synced_count": 2,
+                    },
+                    on_session_update=lambda m: saved.update(m),
+                )
+        finally:
+            dpool.shutdown()
+        dsh_rec = [r["msg"] for r in _read_recorded(log_dsh)]
+        self.assertTrue(any(m.get("method") == "session/resume" and m["params"]["sessionId"] == "dsh_sess_persisted_1" for m in dsh_rec))
+        self.assertFalse(any(m.get("method") == "session/new" for m in dsh_rec))
+        self.assertEqual(saved.get("external_id"), "dsh_sess_persisted_1")
+
 
 if __name__ == "__main__":
     unittest.main()

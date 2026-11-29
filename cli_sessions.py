@@ -26,6 +26,72 @@ def _codex_sandbox_for_mode(permission_mode):
     return "read-only"
 
 
+def _codex_turn_sandbox_policy(permission_mode, cwd):
+    m = normalize_permission_mode(permission_mode)
+    if m == "full_access":
+        return {"type": "dangerFullAccess"}
+    if m == "workspace_write":
+        policy = {"type": "workspaceWrite"}
+        if cwd:
+            policy["writableRoots"] = [str(cwd)]
+        return policy
+    return {"type": "readOnly"}
+
+
+def _build_fresh_cli_turn_context(sys_prompt, conv_msgs, *, max_summary_chars=2400):
+    """Build clean (effective_sys, prompt_text, is_handoff) for a brand-new CLI thread/session.
+
+    When handing off an existing multi-turn conversation (e.g. switching from Antigravity to Codex),
+    NEVER dump the entire historical transcript into the user message bubble. Put ONLY the user's
+    latest question as `prompt_text`, and condense earlier turns into a compact handoff summary
+    attached to `effective_sys`.
+    """
+    sys_clean = str(sys_prompt or "").strip()
+    msgs = [m for m in (conv_msgs or []) if isinstance(m, dict)]
+    if not msgs:
+        return sys_clean, "", False
+    if len(msgs) == 1:
+        return sys_clean, str(msgs[0].get("content") or "").strip(), False
+
+    # Multi-turn handoff into a fresh thread/session
+    if msgs[-1].get("role") == "user":
+        latest_text = str(msgs[-1].get("content") or "").strip()
+        prior = msgs[:-1]
+    else:
+        latest_text = str(msgs[-1].get("content") or "").strip()
+        prior = msgs[:-1]
+
+    role_map = {"user": "用户", "assistant": "助手"}
+    summary_lines = []
+    used = 0
+    # Keep at most the most recent 8 prior messages, each concisely trimmed
+    recent_prior = prior[-8:]
+    if len(prior) > 8:
+        summary_lines.append(f"（此前另有 {len(prior) - 8} 条更早记录已省略）")
+    for m in recent_prior:
+        txt = " ".join(str(m.get("content") or "").split())
+        if not txt:
+            continue
+        limit = 360 if m is recent_prior[-1] else 200
+        if len(txt) > limit:
+            txt = txt[:limit].rstrip() + "…"
+        line = f"- {role_map.get(m.get('role'), m.get('role', '用户'))}：{txt}"
+        if used + len(line) > max_summary_chars:
+            break
+        summary_lines.append(line)
+        used += len(line) + 1
+
+    if summary_lines:
+        handoff_block = (
+            "【跨模型/重建会话前情摘要（仅供参考，请直接回答用户最新一条问题）】\n"
+            + "\n".join(summary_lines)
+        )
+        effective_sys = f"{sys_clean}\n\n{handoff_block}" if sys_clean else handoff_block
+    else:
+        effective_sys = sys_clean
+    return effective_sys, latest_text, True
+
+
 def _acp_path_in_workspace(raw_in, workspace_dir):
     if not workspace_dir or not isinstance(raw_in, dict):
         return True
@@ -411,6 +477,7 @@ class CodexAppServerPool:
         self._listeners_lock = threading.Lock()
         self._listeners = {}  # thread_id -> queue.Queue
         self._active_runs = {}  # run_id -> (thread_id, turn_id, ev_q)
+        self._cancelled_runs = set()
 
     def _ensure_started(self, binary):
         with self._lock:
@@ -501,8 +568,11 @@ class CodexAppServerPool:
     def cancel_run(self, run_id):
         if run_id is None:
             return
+        rid = int(run_id)
         with self._listeners_lock:
-            active = self._active_runs.pop(int(run_id), None)
+            active = self._active_runs.pop(rid, None)
+            if active:
+                self._cancelled_runs.add(rid)
         if not active:
             return
         tid, turn_id, ev_q = active
@@ -596,7 +666,6 @@ class CodexAppServerPool:
                 if (
                     cand
                     and cand.get("workspace_dir") == cwd
-                    and cand.get("permission_mode") == perm_mode
                     and len(conv_msgs) > int(cand.get("synced_count", 0))
                     and conv_msgs
                     and conv_msgs[-1].get("role") == "user"
@@ -610,7 +679,6 @@ class CodexAppServerPool:
             and isinstance(persisted_session, dict)
             and persisted_session.get("external_id")
             and persisted_session.get("workspace_dir") == cwd
-            and persisted_session.get("permission_mode") == perm_mode
             and len(conv_msgs) > int(persisted_session.get("synced_count", 0))
             and conv_msgs
             and conv_msgs[-1].get("role") == "user"
@@ -632,7 +700,7 @@ class CodexAppServerPool:
                         "thread_id": resumed_id,
                         "synced_count": int(persisted_session.get("synced_count", 0)),
                         "workspace_dir": cwd,
-                        "permission_mode": perm_mode,
+                        "permission_mode": persisted_session.get("permission_mode") or perm_mode,
                     }
                     _LOG.info("Resumed persisted Codex thread %s for %s", resumed_id, session_key)
             except Exception as exc:
@@ -647,6 +715,7 @@ class CodexAppServerPool:
             # 复用/恢复会话时只传本轮最新用户消息附带的图片，绝不重传历史旧截图
             send_images = list(latest_images if latest_images is not None else [])
         else:
+            effective_dev, prompt_text, is_handoff = _build_fresh_cli_turn_context(dev_instructions, conv_msgs)
             start_params = {
                 "cwd": cwd,
                 "sandbox": _codex_sandbox_for_mode(perm_mode),
@@ -655,8 +724,8 @@ class CodexAppServerPool:
             }
             if model and model.lower() not in ("auto", "default"):
                 start_params["model"] = model
-            if dev_instructions:
-                start_params["developerInstructions"] = dev_instructions
+            if effective_dev:
+                start_params["developerInstructions"] = effective_dev
             started = rpc.send_request("thread/start", start_params, timeout=20.0)
             thread_obj = started.get("thread") if isinstance(started, dict) else None
             thread_id = str(
@@ -666,19 +735,11 @@ class CodexAppServerPool:
             )
             if not thread_id:
                 raise RuntimeError("Codex app-server 未返回 threadId")
-
-            # Format initial history for a fresh thread
-            if len(conv_msgs) == 1 and conv_msgs[0].get("role") == "user":
-                prompt_text = str(conv_msgs[0].get("content") or "").strip()
+            # 跨模型接力建新线程时只发本轮新附图片，绝不重传早期旧轮次截图
+            if is_handoff:
+                send_images = list(latest_images if latest_images is not None else [])
             else:
-                role_map = {"user": "用户", "assistant": "助手"}
-                blocks = []
-                for m in conv_msgs:
-                    txt = str(m.get("content") or "").strip()
-                    if txt:
-                        blocks.append(f"【{role_map.get(m.get('role'), m.get('role', '用户'))}】\n{txt}")
-                prompt_text = "\n\n".join(blocks)
-            send_images = list(images or [])
+                send_images = list(latest_images if latest_images is not None else (images or []))
 
         input_items = [{"type": "text", "text": prompt_text or "请开始处理"}]
         for img_path in send_images[:6]:
@@ -693,6 +754,8 @@ class CodexAppServerPool:
             turn_params["model"] = model
         if effort in ("low", "medium", "high", "xhigh"):
             turn_params["effort"] = effort
+        if reused and reused.get("permission_mode") != perm_mode:
+            turn_params["sandboxPolicy"] = _codex_turn_sandbox_policy(perm_mode, cwd)
 
         ev_q = queue.Queue()
         self._thread_modes[thread_id] = perm_mode
@@ -908,7 +971,23 @@ class CodexAppServerPool:
                 self.invalidate_session(session_key)
             raise
         except Exception:
-            if session_key:
+            was_cancelled = run_id is not None and int(run_id) in self._cancelled_runs
+            if was_cancelled and session_key and not ephemeral and thread_id:
+                saved_meta = {
+                    "thread_id": thread_id,
+                    "external_id": thread_id,
+                    "synced_count": len(conv_msgs),
+                    "workspace_dir": cwd,
+                    "permission_mode": perm_mode,
+                }
+                with self._lock:
+                    self._threads[session_key] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
+            elif session_key:
                 self.invalidate_session(session_key)
             raise
         finally:
@@ -916,6 +995,7 @@ class CodexAppServerPool:
                 self._listeners.pop(thread_id, None)
                 if run_id is not None:
                     self._active_runs.pop(int(run_id), None)
+                    self._cancelled_runs.discard(int(run_id))
 
     def shutdown(self):
         with self._lock:
@@ -1189,6 +1269,7 @@ class AgyAcpPool:
             prompt_text = str(conv_msgs[-1].get("content") or "").strip()
             send_images = list(latest_images if latest_images is not None else [])
         else:
+            effective_sys, latest_prompt, is_handoff = _build_fresh_cli_turn_context(sys_prompt, conv_msgs)
             new_params = {
                 "cwd": cwd,
                 "mcpServers": [],
@@ -1196,11 +1277,11 @@ class AgyAcpPool:
             valid_extra = [str(d) for d in (extra_dirs or []) if d and Path(d).is_dir() and str(d) != cwd]
             if valid_extra:
                 new_params["additionalDirectories"] = valid_extra
-            if sys_prompt and self._supports_system_prompt_append(init_res):
-                new_params["_meta"] = {"antigravity": {"systemPrompt": {"append": sys_prompt}}}
+            if effective_sys and self._supports_system_prompt_append(init_res):
+                new_params["_meta"] = {"antigravity": {"systemPrompt": {"append": effective_sys}}}
                 embedded_sys = ""
             else:
-                embedded_sys = sys_prompt
+                embedded_sys = effective_sys
 
             created = rpc.send_request("session/new", new_params, timeout=20.0)
             session_id = str((created or {}).get("sessionId") or "")
@@ -1210,19 +1291,15 @@ class AgyAcpPool:
             if isinstance(created, dict) and isinstance(created.get("models"), dict):
                 current_model = str(created["models"].get("currentModelId") or "")
 
-            role_map = {"user": "用户", "assistant": "助手"}
-            blocks = []
-            if embedded_sys:
-                blocks.append(f"【系统指令】\n{embedded_sys}")
-            if len(conv_msgs) == 1 and conv_msgs[0].get("role") == "user" and not embedded_sys:
-                prompt_text = str(conv_msgs[0].get("content") or "").strip()
+            if embedded_sys and latest_prompt:
+                prompt_text = f"{latest_prompt}\n\n---\n【系统与前情参考】\n{embedded_sys}"
             else:
-                for m in conv_msgs:
-                    txt = str(m.get("content") or "").strip()
-                    if txt:
-                        blocks.append(f"【{role_map.get(m.get('role'), m.get('role', '用户'))}】\n{txt}")
-                prompt_text = "\n\n".join(blocks)
-            send_images = list(images or [])
+                prompt_text = latest_prompt or embedded_sys
+            # 跨模型接力建新会话时只传本轮新图，绝不重传历史旧截图
+            if is_handoff:
+                send_images = list(latest_images if latest_images is not None else [])
+            else:
+                send_images = list(latest_images if latest_images is not None else (images or []))
 
         desired_model = str(model or "").strip()
         if desired_model and desired_model.lower() not in ("auto", "default") and desired_model != current_model:
@@ -1645,6 +1722,8 @@ class DshAcpPool:
         permission_mode="read_only",
         max_tool_calls=None,
         ephemeral=False,
+        persisted_session=None,
+        on_session_update=None,
         timeout=180.0,
         on_event=None,
     ):
@@ -1671,6 +1750,40 @@ class DshAcpPool:
                 ):
                     reused = dict(cand)
 
+        if (
+            reused is None
+            and session_key
+            and not ephemeral
+            and isinstance(persisted_session, dict)
+            and persisted_session.get("external_id")
+            and persisted_session.get("workspace_dir") == cwd
+            and len(conv_msgs) > int(persisted_session.get("synced_count", 0))
+            and conv_msgs
+            and conv_msgs[-1].get("role") == "user"
+        ):
+            for r_method in ("session/resume", "session/load"):
+                try:
+                    resumed = rpc.send_request(
+                        r_method,
+                        {"sessionId": str(persisted_session["external_id"]), "cwd": cwd, "mcpServers": []},
+                        timeout=25.0,
+                    )
+                    resumed_id = str((resumed or {}).get("sessionId") or persisted_session["external_id"])
+                    r_val, r_opts = self._extract_model_options(resumed)
+                    r_mode = self._extract_mode_config(resumed)
+                    reused = {
+                        "session_id": resumed_id,
+                        "synced_count": int(persisted_session.get("synced_count", 0)),
+                        "workspace_dir": cwd,
+                        "model_value": r_val or persisted_session.get("model_value") or "",
+                        "model_options": r_opts or persisted_session.get("model_options") or [],
+                        "mode_cfg": r_mode or persisted_session.get("mode_cfg"),
+                    }
+                    _LOG.info("Resumed persisted DSH ACP session %s via %s", resumed_id, r_method)
+                    break
+                except Exception as exc:
+                    _LOG.info("DSH %s fallback: %s", r_method, exc)
+
         if on_event:
             on_event({"type": "phase", "phase": "连接模型" if not reused else "读取上下文"})
 
@@ -1688,18 +1801,11 @@ class DshAcpPool:
             current_val, model_options = self._extract_model_options(created)
             mode_cfg = self._extract_mode_config(created)
 
-            role_map = {"user": "用户", "assistant": "助手"}
-            blocks = []
-            if sys_prompt:
-                blocks.append(f"【系统指令】\n{sys_prompt}")
-            if len(conv_msgs) == 1 and conv_msgs[0].get("role") == "user" and not sys_prompt:
-                prompt_text = str(conv_msgs[0].get("content") or "").strip()
+            effective_sys, latest_prompt, _ = _build_fresh_cli_turn_context(sys_prompt, conv_msgs)
+            if effective_sys and latest_prompt:
+                prompt_text = f"{latest_prompt}\n\n---\n【系统与前情参考】\n{effective_sys}"
             else:
-                for m in conv_msgs:
-                    txt = str(m.get("content") or "").strip()
-                    if txt:
-                        blocks.append(f"【{role_map.get(m.get('role'), m.get('role', '用户'))}】\n{txt}")
-                prompt_text = "\n\n".join(blocks)
+                prompt_text = latest_prompt or effective_sys
 
         target_val = self._resolve_model_value(model, model_options)
         if target_val and target_val != current_val:
@@ -1854,15 +1960,22 @@ class DshAcpPool:
                 usage = {"total_tokens": usage_used_tokens}
 
             if session_key and not ephemeral:
+                saved_meta = {
+                    "session_id": session_id,
+                    "external_id": session_id,
+                    "synced_count": len(conv_msgs) if is_soft_steered else (len(conv_msgs) + 1),
+                    "workspace_dir": cwd,
+                    "model_value": current_val,
+                    "model_options": model_options,
+                    "mode_cfg": mode_cfg,
+                }
                 with self._lock:
-                    self._sessions[session_key] = {
-                        "session_id": session_id,
-                        "synced_count": len(conv_msgs) if is_soft_steered else (len(conv_msgs) + 1),
-                        "workspace_dir": cwd,
-                        "model_value": current_val,
-                        "model_options": model_options,
-                        "mode_cfg": mode_cfg,
-                    }
+                    self._sessions[session_key] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
 
             _flush_thought_step()
             content = "".join(content_parts).strip()
@@ -1888,15 +2001,22 @@ class DshAcpPool:
         except Exception:
             was_soft = run_id is not None and int(run_id) in self._soft_steered_runs
             if was_soft and session_key and not ephemeral:
+                saved_meta = {
+                    "session_id": session_id,
+                    "external_id": session_id,
+                    "synced_count": len(conv_msgs),
+                    "workspace_dir": cwd,
+                    "model_value": current_val,
+                    "model_options": model_options,
+                    "mode_cfg": mode_cfg,
+                }
                 with self._lock:
-                    self._sessions[session_key] = {
-                        "session_id": session_id,
-                        "synced_count": len(conv_msgs),
-                        "workspace_dir": cwd,
-                        "model_value": current_val,
-                        "model_options": model_options,
-                        "mode_cfg": mode_cfg,
-                    }
+                    self._sessions[session_key] = saved_meta
+                if callable(on_session_update):
+                    try:
+                        on_session_update(saved_meta)
+                    except Exception:
+                        pass
             elif session_key:
                 self.invalidate_session(session_key)
             raise
@@ -2154,18 +2274,11 @@ class GenericAcpPool:
                     rpc.send_request("session/set_model", {"sessionId": session_id, "modelId": str(model)}, timeout=8.0)
                 except Exception:
                     pass
-            role_map = {"user": "用户", "assistant": "助手"}
-            blocks = []
-            if sys_prompt:
-                blocks.append(f"【系统指令】\n{sys_prompt}")
-            if len(conv_msgs) == 1 and conv_msgs[0].get("role") == "user" and not sys_prompt:
-                prompt_text = str(conv_msgs[0].get("content") or "").strip()
+            effective_sys, latest_prompt, _ = _build_fresh_cli_turn_context(sys_prompt, conv_msgs)
+            if effective_sys and latest_prompt:
+                prompt_text = f"{latest_prompt}\n\n---\n【系统与前情参考】\n{effective_sys}"
             else:
-                for m in conv_msgs:
-                    txt = str(m.get("content") or "").strip()
-                    if txt:
-                        blocks.append(f"【{role_map.get(m.get('role'), m.get('role', '用户'))}】\n{txt}")
-                prompt_text = "\n\n".join(blocks)
+                prompt_text = latest_prompt or effective_sys
 
         reasoning_parts = []
         current_thought_buf = []

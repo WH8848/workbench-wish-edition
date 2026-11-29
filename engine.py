@@ -862,6 +862,13 @@ class TaskEngine:
         if pub:
             self.events.publish(pub[0], pub[1])
 
+    def cancel_cli_runs(self, run_id):
+        """Cancel in-flight CLI turns while preserving persisted threadId/sessionId for reuse."""
+        CODEX_POOL.cancel_run(run_id)
+        AGY_POOL.soft_cancel_run(run_id)
+        DSH_POOL.soft_cancel_run(run_id)
+        GENERIC_ACP_POOL.soft_cancel_run(run_id)
+
     def invalidate_cli_sessions(self, run_id, workspace_dir=""):
         key = f"run:{run_id}:direct:{str(workspace_dir or '').strip()}"
         CODEX_POOL.cancel_run(run_id)
@@ -1078,7 +1085,7 @@ class TaskEngine:
         elif action == "stop":
             if run["status"] in ("queued", "running", "waiting_user"):
                 self.storage.update_run(run_id, status="stopped")
-                self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
+                self.cancel_cli_runs(run_id)
                 with self.stream_lock:
                     self.active_streams.pop(int(run_id), None)
                 self.events.publish("stream_end", {"run_id": int(run_id)})
@@ -1409,9 +1416,9 @@ class TaskEngine:
                 interrupt = True
 
             if interrupt:
-                # 立即发送：使当前正在执行的旧尝试失效，并立刻拉起新一轮响应（不阻塞等待旧请求结束）
+                # 立即发送：中止当前正在执行的旧尝试并保留底层 threadId/sessionId，立刻续发新消息
                 self._clear_steers(run_id)
-                self.invalidate_cli_sessions(run_id, run.get("workspace_dir"))
+                self.cancel_cli_runs(run_id)
                 with self.stream_lock:
                     self.active_streams.pop(int(run_id), None)
                 self.events.publish("stream_end", {"run_id": int(run_id)})
